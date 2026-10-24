@@ -205,20 +205,33 @@ var edaEsbuildExportName = (() => {
       }
 
       const bodyString = JSON.stringify(payload);
-      let resp;
+      let resp = null;
       if (typeof eda !== "undefined" && eda.sys_ClientUrl && typeof eda.sys_ClientUrl.request === "function") {
-        resp = await eda.sys_ClientUrl.request(
-          ENDPOINT_URL,
-          "POST",
-          bodyString,
-          { headers: { "Content-Type": "application/json" } }
-        );
-      } else {
-        resp = await fetch(ENDPOINT_URL, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: bodyString
-        });
+        try {
+          resp = await eda.sys_ClientUrl.request(
+            ENDPOINT_URL,
+            "POST",
+            bodyString,
+            { headers: { "Content-Type": "application/json" } }
+          );
+        } catch (e1) {
+          try {
+            resp = await eda.sys_ClientUrl.request(
+              ENDPOINT_URL,
+              "POST",
+              { headers: { "Content-Type": "application/json" }, body: bodyString }
+            );
+          } catch (e2) {}
+        }
+      }
+      if (!resp && typeof fetch === "function") {
+        try {
+          resp = await fetch(ENDPOINT_URL, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: bodyString
+          });
+        } catch (fetchErr) {}
       }
 
       return true;
@@ -231,11 +244,20 @@ var edaEsbuildExportName = (() => {
     if (isPolling) return;
     isPolling = true;
     try {
-      let resp;
+      let resp = null;
       if (typeof eda !== "undefined" && eda.sys_ClientUrl && typeof eda.sys_ClientUrl.request === "function") {
-        resp = await eda.sys_ClientUrl.request(POLL_URL, "GET");
-      } else if (typeof fetch === "function") {
-        resp = await fetch(POLL_URL);
+        try {
+          resp = await eda.sys_ClientUrl.request(POLL_URL, "GET", null, {});
+        } catch (e1) {
+          try {
+            resp = await eda.sys_ClientUrl.request(POLL_URL, "GET");
+          } catch (e2) {}
+        }
+      }
+      if (!resp && typeof fetch === "function") {
+        try {
+          resp = await fetch(POLL_URL);
+        } catch (fetchErr) {}
       }
       if (resp) {
         let data = null;
@@ -262,19 +284,32 @@ var edaEsbuildExportName = (() => {
     }
   }
 
+  let fallbackIntervalId = null;
+
   function startMcpPullBridge() {
     try {
       if (typeof eda !== "undefined" && eda.sys_Timer && typeof eda.sys_Timer.setIntervalTimer === "function") {
-        eda.sys_Timer.setIntervalTimer(TIMER_ID, 1200, pollMcpServer);
+        eda.sys_Timer.setIntervalTimer(TIMER_ID, 800, pollMcpServer);
       }
     } catch (e) {}
+    try {
+      if (typeof setInterval === "function" && !fallbackIntervalId) {
+        fallbackIntervalId = setInterval(pollMcpServer, 800);
+      }
+    } catch (e) {}
+    // Trigger an immediate check on startup
+    if (typeof setTimeout === "function") {
+      setTimeout(pollMcpServer, 100);
+    }
   }
 
   function activate(status, arg) {
     startMcpPullBridge();
-    // Perform a silent sync when editors open
-    if (status === "onEditorSchematic" || status === "onEditorPcb" || status === "onProjectOpened") {
-      captureAndSendSchematic();
+    // Perform a sync whenever activated or editors open
+    if (typeof setTimeout === "function") {
+      setTimeout(() => {
+        captureAndSendSchematic();
+      }, 300);
     }
   }
 
@@ -282,6 +317,12 @@ var edaEsbuildExportName = (() => {
     try {
       if (typeof eda !== "undefined" && eda.sys_Timer && typeof eda.sys_Timer.clearIntervalTimer === "function") {
         eda.sys_Timer.clearIntervalTimer(TIMER_ID);
+      }
+    } catch (e) {}
+    try {
+      if (fallbackIntervalId) {
+        clearInterval(fallbackIntervalId);
+        fallbackIntervalId = null;
       }
     } catch (e) {}
   }

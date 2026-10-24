@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+import re
 import sys
 import threading
 import time
@@ -169,7 +170,7 @@ def ensure_live_receiver_daemon(port: int = 8765) -> bool:
     return True
 
 
-def request_live_pull(timeout: float = 4.0, port: int = 8765) -> Optional[str]:
+def request_live_pull(timeout: float = 5.0, port: int = 8765) -> Optional[str]:
     """
     Initiates an on-demand schematic pull from EasyEDA Pro.
     Works both in-process (when this process owns the live receiver) and cross-process (via /trigger_pull).
@@ -178,8 +179,7 @@ def request_live_pull(timeout: float = 4.0, port: int = 8765) -> Optional[str]:
     target_port = _ACTIVE_SERVER_PORT if _ACTIVE_SERVER_PORT is not None else port
     ensure_live_receiver_daemon(port=target_port)
     if _ACTIVE_SERVER_PORT == target_port:
-        if _LAST_POLL_TIME > 0 and (time.time() - _LAST_POLL_TIME) < 15.0:
-            _wait_for_in_process_pull(timeout=timeout)
+        _wait_for_in_process_pull(timeout=timeout)
         return _LAST_LIVE_REPORT
 
     # Cross-process: ask the running live receiver daemon on `target_port` to trigger a pull
@@ -238,7 +238,14 @@ class EasyEDALiveHandler(BaseHTTPRequestHandler):
             cmd = "pull_schematic" if should_pull else "idle"
             self.wfile.write(json.dumps({"command": cmd}).encode("utf-8"))
         elif self.path.startswith("/trigger_pull"):
-            wait_sec = 4.0 if (_LAST_POLL_TIME > 0 and (time.time() - _LAST_POLL_TIME) < 15.0) else 1.5
+            wait_sec = 5.0
+            if "timeout=" in self.path:
+                try:
+                    m = re.search(r"timeout=([0-9.]+)", self.path)
+                    if m:
+                        wait_sec = float(m.group(1))
+                except Exception:
+                    pass
             pulled = _wait_for_in_process_pull(timeout=wait_sec)
             report = reevaluate_live_report()
             self.send_response(200)
@@ -330,7 +337,7 @@ def audit_schematic(schematic_path: Optional[str] = None, bom_path: Optional[str
     pm = PartsManager()
 
     if not schematic_path or schematic_path.lower() == "live":
-        pulled_report = request_live_pull(timeout=4.0)
+        pulled_report = request_live_pull(timeout=5.0)
         report = reevaluate_live_report(pm)
         if report:
             return report

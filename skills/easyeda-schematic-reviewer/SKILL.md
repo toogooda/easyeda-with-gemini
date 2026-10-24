@@ -27,8 +27,9 @@ The reviewer operates on a **Zero-Suppression Architecture**:
 * 🚫 **DO NOT print raw report text containing emojis to PowerShell stdout:** The Windows terminal encoding (`cp1252`) will throw `UnicodeEncodeError: 'charmap'` on status emojis (`🔴`, `🟡`, `🟢`). Always write the report output directly to `review_report.md` using UTF-8 encoding.
 * 🚫 **NEVER restore cache files from git:** If a component in `review_report.md` lacks a profile or has unmapped pin names (`-`), you MUST read its datasheet directly from the component's `Datasheet:` URL and create its profile. Attempting to retrieve old cache files via git is strictly prohibited.
 * ⚠️ **Handling Inactive Live Sessions:** If `audit_schematic('live')` returns `"No live schematic received yet..."`:
-  - Do NOT start exploring the filesystem or running diagnostics.
-  - Simply ask the user to either open their schematic in EasyEDA Pro with the live extension running, or provide the file paths to their exported netlist (`.tel`, `.net`, `.json`) and optional BOM (`.xlsx`, `.csv`), for example: `tests/Netlist_Schematic_2026-10-17.tel` and `tests/BOM_RemoteNode_Schematic_2026-10-17.xlsx`.
+  - Verify that the user has EasyEDA Pro open with both Schematic and PCB tabs loaded.
+  - In EasyEDA Pro, ensure **"Allow External Interaction" (允许外部交互)** is toggled **ON** in the Extension Manager (**Advanced -> Extensions -> Extensions... -> Installed -> Antigravity Reviewer**). This permission is required by EasyEDA Pro for the extension to communicate with the local bridge.
+  - Simply ask the user to confirm both tabs are open and external interaction is enabled, or provide file paths to their exported netlist (`.tel`, `.net`, `.json`) and optional BOM (`.xlsx`, `.csv`).
 
 ---
 
