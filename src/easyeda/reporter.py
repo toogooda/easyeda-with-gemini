@@ -1,8 +1,9 @@
 from __future__ import annotations
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
+import math
 
-from .models import Component, SchematicGraph, CheckResult, CheckStatus
+from .models import Component, Pin, SchematicGraph, CheckResult, CheckStatus
 from .parts_manager import PartsManager
 from .checker_diodes import check_all_diodes_and_leds, get_diode_pins, _find_led_series_resistor
 from .checker_transistors import check_all_transistors, get_bjt_pins, get_mosfet_pins, _find_pull_resistor
@@ -60,6 +61,157 @@ def get_component_functional_description(comp: Component, profile: Optional[Any]
     elif any(ldo in val_up for ldo in ["AMS1117", "LM1117", "ME6211", "LP2985"]):
         return "Low-Dropout Voltage Regulator"
     return ""
+
+
+def generate_decoupling_proximity_section(comp: Component, graph: SchematicGraph, parts_manager: Optional[PartsManager] = None) -> List[str]:
+    """Generates the Decoupling Proximity Table and layout analysis for an IC or MCU."""
+    lines: List[str] = []
+
+    # 1. Identify Ground Net
+    gnd_net = "GND"
+    for pin in comp.pins.values():
+        p_up = pin.name.upper()
+        if p_up in ("GND", "VSS", "AGND", "PGND", "0V") or (graph.get_net(pin.net) and graph.get_net(pin.net).is_ground):
+            gnd_net = pin.net
+            break
+
+    # 2. Identify Power Pins
+    prof = parts_manager.find_profile(comp.lcsc_id or "", comp.value or "") if parts_manager else None
+    power_pins: List[Pin] = []
+    seen_pin_nums = set()
+
+    if prof and prof.power_pins:
+        for p_spec in prof.power_pins:
+            num = str(p_spec.get("pin", ""))
+            name = str(p_spec.get("name", "")).upper()
+            p = comp.get_pin(num) or (comp.get_pin_by_name(name) if name else None)
+            if p and p.number not in seen_pin_nums:
+                power_pins.append(p)
+                seen_pin_nums.add(p.number)
+
+    # Heuristic / net-driven discovery for any power pins not in profile
+    for pin in comp.pins.values():
+        if pin.number in seen_pin_nums:
+            continue
+        p_up = pin.name.upper()
+        net_up = pin.net.upper() if pin.net else ""
+        net_obj = graph.get_net(pin.net) if pin.net else None
+
+        # Exclude ground
+        if (net_obj and net_obj.is_ground) or p_up in ("GND", "VSS", "AGND", "PGND", "0V") or "GND" in net_up:
+            continue
+
+        is_pwr = (
+            (net_obj and net_obj.is_power)
+            or p_up in ("VDD", "VCC", "VIN", "VOUT", "V+", "VBAT", "VS")
+            or any(p in p_up for p in ["VDD", "VCC", "VIN", "VOUT", "VBAT", "VS"])
+            or any(p in net_up for p in ["3V3", "5V", "VCC", "VDD", "VS", "PWR", "LORAON", "PWRON", "PERVOLTAGE", "VIN"])
+        )
+        if is_pwr:
+            power_pins.append(pin)
+            seen_pin_nums.add(pin.number)
+
+    if not power_pins:
+        return lines
+
+    lines.append("#### Decoupling Proximity & Layout Analysis")
+
+    if not graph.pcb_open or not graph.pcb_components:
+        lines.append("> [!WARNING]")
+        lines.append("> **Physical PCB Layout Not Captured:** Open both the Schematic and PCB tabs in EasyEDA Pro to enable pad-to-pad physical proximity analysis, layer verification, and layout swap detection.")
+        lines.append("")
+        return lines
+
+    lines.append("| IC Pin | Power Net | Nearest PCB Cap | Physical Distance | Cap Value | Layer | Schematic Intent Cap | Status & Analysis |")
+    lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+
+    sorted_p_pins = sorted(power_pins, key=lambda p: (int(p.number) if p.number.isdigit() else 999, p.number))
+    pcb_ic = graph.get_pcb_component(comp.ref_des)
+
+    for pin in sorted_p_pins:
+        p_name = pin.name if (pin.name and pin.name != pin.number) else ""
+        if not p_name and prof and prof.pin_map and str(pin.number) in prof.pin_map:
+            p_name = str(prof.pin_map[str(pin.number)])
+        pin_label = f"Pin {pin.number} ({p_name})" if p_name else f"Pin {pin.number}"
+        net_name = pin.net or "NC"
+
+        # Find capacitors on this rail
+        rail_caps = graph.find_capacitors_between(net_name, gnd_net) if pin.net else []
+        if not rail_caps and gnd_net != "GND" and pin.net:
+            rail_caps = graph.find_capacitors_between(net_name, "GND")
+
+        if not rail_caps:
+            lines.append(f"| {pin_label} | {net_name} | None | - | - | - | None | 🔴 FAIL (Missing Decoupling: No capacitors detected on rail) |")
+            continue
+
+        # Physical distance
+        ic_x, ic_y = (0.0, 0.0)
+        ic_layer = 1
+        if pcb_ic:
+            ic_layer = pcb_ic.layer
+            ic_pad = pcb_ic.get_pad(pin.number) or pcb_ic.get_pad_on_net(net_name)
+            if ic_pad:
+                ic_x, ic_y = ic_pad.x, ic_pad.y
+            else:
+                ic_x, ic_y = pcb_ic.x, pcb_ic.y
+
+        cap_distances = []
+        for c in rail_caps:
+            pcb_c = graph.get_pcb_component(c.ref_des)
+            if pcb_c:
+                c_pad = pcb_c.get_pad_on_net(net_name)
+                c_x = c_pad.x if c_pad else pcb_c.x
+                c_y = c_pad.y if c_pad else pcb_c.y
+                c_layer = pcb_c.layer
+                dist = math.sqrt((c_x - ic_x)**2 + (c_y - ic_y)**2)
+                cap_distances.append((c, dist, c_layer))
+
+        if not cap_distances:
+            lines.append(f"| {pin_label} | {net_name} | None | - | - | - | None | ⚠️ Capacitors in schematic, but unplaced on PCB |")
+            continue
+
+        cap_distances.sort(key=lambda x: x[1])
+        nearest_c, nearest_dist, cap_layer = cap_distances[0]
+
+        # Schematic intent calculation
+        sch_intent_c = None
+        sch_intent_pcb_dist = None
+        if comp.sch_x is not None and comp.sch_y is not None:
+            sch_candidates = []
+            for c in rail_caps:
+                if c.sch_x is not None and c.sch_y is not None:
+                    d_sch = math.sqrt((c.sch_x - comp.sch_x)**2 + (c.sch_y - comp.sch_y)**2)
+                    sch_candidates.append((c, d_sch))
+            if sch_candidates:
+                sch_candidates.sort(key=lambda x: x[1])
+                sch_intent_c = sch_candidates[0][0]
+                sch_intent_pcb_dist = next((d for c_item, d, _ in cap_distances if c_item.ref_des == sch_intent_c.ref_des), None)
+
+        # Proximity classification
+        if nearest_dist <= 3.0:
+            quality = "🟢 Dedicated Local Bypass"
+        elif nearest_dist <= 8.0:
+            quality = "🟡 Secondary Decoupling"
+        else:
+            quality = "🔴 Remote Rail (>8mm)"
+
+        layer_label = f"L{cap_layer} (Same Layer)" if cap_layer == ic_layer else f"L{cap_layer} (Via Return)"
+
+        # Check Layout Swap
+        if sch_intent_c and sch_intent_c.ref_des != nearest_c.ref_des:
+            intent_label = f"{sch_intent_c.ref_des} ({sch_intent_pcb_dist:.1f} mm)" if sch_intent_pcb_dist is not None else sch_intent_c.ref_des
+            status_desc = f"{quality} (⚠️ Layout Swap: {nearest_c.ref_des} placed locally on PCB ({nearest_dist:.1f}mm), but {sch_intent_c.ref_des} drawn adjacent in schematic ({sch_intent_pcb_dist:.1f}mm on PCB))"
+        else:
+            intent_label = nearest_c.ref_des
+            status_desc = f"{quality} ({nearest_dist:.1f}mm)"
+
+        if cap_layer != ic_layer:
+            status_desc += f" [Layer mismatch: IC on L{ic_layer}, Cap on L{cap_layer}]"
+
+        lines.append(f"| {pin_label} | {net_name} | {nearest_c.ref_des} | {nearest_dist:.1f} mm | {nearest_c.value} | {layer_label} | {intent_label} | {status_desc} |")
+
+    lines.append("")
+    return lines
 
 
 def generate_schematic_report(graph: SchematicGraph, parts_manager: Optional[PartsManager] = None) -> str:
@@ -340,7 +492,10 @@ def generate_schematic_report(graph: SchematicGraph, parts_manager: Optional[Par
                     if len(caps) > 3:
                         cap_str += f", +{len(caps)-3} more"
                     md.append(f"| {pin.number} | {p_name} | {net_name} | {role} | {cap_str} |")
-            md.append("")
+                md.append("")
+
+            if comp:
+                md.extend(generate_decoupling_proximity_section(comp, graph, parts_manager))
 
 
     # 4. Microcontroller & Bus Pin Mapping
@@ -372,6 +527,9 @@ def generate_schematic_report(graph: SchematicGraph, parts_manager: Optional[Par
             for c in checks:
                 md.append(f"* {c.badge} {c.message}")
             md.append("")
+
+            if comp:
+                md.extend(generate_decoupling_proximity_section(comp, graph, parts_manager))
 
             # Bus crossovers table
             buses = bus_results.get(ref_des, [])

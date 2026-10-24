@@ -8,7 +8,7 @@ from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-from .models import SchematicGraph
+from .models import SchematicGraph, PcbPad, PcbComponent
 from .parser import parse_schematic_json, parse_protel_netlist
 from .datasheet_extractor import parse_bom, merge_bom_into_graph
 from .parts_manager import PartsManager
@@ -72,6 +72,33 @@ def _build_graph_from_payload(raw_text: str) -> SchematicGraph:
         else:
             graph = parse_schematic_json(data)
             graph.source_path = "EasyEDA Pro Live Bridge (JSON Payload)"
+
+        if isinstance(data, dict):
+            if "bom_data" in data and isinstance(data["bom_data"], dict):
+                merge_bom_into_graph(graph, data["bom_data"])
+                graph.bom_path = "Live Session BOM"
+            graph.sch_open = bool(data.get("sch_open", False))
+            graph.pcb_open = bool(data.get("pcb_open", False))
+            if "pcb_components" in data and isinstance(data["pcb_components"], list):
+                for p_comp in data["pcb_components"]:
+                    if isinstance(p_comp, dict) and "ref_des" in p_comp:
+                        pcb_c = PcbComponent(
+                            ref_des=str(p_comp["ref_des"]),
+                            x=float(p_comp.get("x", 0.0)),
+                            y=float(p_comp.get("y", 0.0)),
+                            layer=int(p_comp.get("layer", 1)),
+                            rotation=float(p_comp.get("rotation", 0.0)),
+                        )
+                        for pad in p_comp.get("pads", []):
+                            if isinstance(pad, dict) and "pad_number" in pad:
+                                p_pad = PcbPad(
+                                    pad_number=str(pad["pad_number"]),
+                                    net=str(pad.get("net", "")),
+                                    x=float(pad.get("x", pcb_c.x)),
+                                    y=float(pad.get("y", pcb_c.y)),
+                                )
+                                pcb_c.pads[p_pad.pad_number] = p_pad
+                        graph.pcb_components[pcb_c.ref_des] = pcb_c
     else:
         graph = parse_protel_netlist(stripped)
         graph.source_path = "EasyEDA Pro Live Bridge (Protel Wirelist)"

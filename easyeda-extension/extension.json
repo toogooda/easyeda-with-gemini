@@ -2,8 +2,8 @@
 	"name": "easyeda-with-gemini",
 	"uuid": "7a3e8c145b294d819b76f38b4c91a021",
 	"displayName": "Antigravity Reviewer",
-	"description": "Live AI Schematic Reviewer connecting EasyEDA Pro to Antigravity and Gemini",
-	"version": "1.1.0",
+	"description": "Headless AI Schematic & PCB Reviewer connecting EasyEDA Pro to Antigravity",
+	"version": "1.2.0",
 	"publisher": "Antigravity",
 	"engines": {
 		"eda": "^2.2.0"
@@ -17,7 +17,8 @@
 	"keywords": [
 		"Tool",
 		"AI",
-		"Schematic"
+		"Schematic",
+		"PCB"
 	],
 	"images": {
 		"logo": "./images/logo.png"
@@ -29,41 +30,10 @@
 		"onLogged": true,
 		"onProjectOpened": true,
 		"onEditorSchematic": true,
+		"onEditorPcb": true,
 		"onChangeAllowExternalInteractions": "on"
 	},
 	"entry": "./dist/index",
 	"dependentExtensions": {},
-	"headerMenus": {
-		"home": [
-			{
-				"id": "antigravity_home_menu",
-				"title": "Antigravity",
-				"menuItems": [
-					{
-						"id": "antigravity_about",
-						"title": "About Antigravity Reviewer...",
-						"registerFn": "about"
-					}
-				]
-			}
-		],
-		"sch": [
-			{
-				"id": "antigravity_sch_menu",
-				"title": "Antigravity",
-				"menuItems": [
-					{
-						"id": "audit_with_antigravity",
-						"title": "Audit Schematic with Antigravity",
-						"registerFn": "auditWithAntigravity"
-					},
-					{
-						"id": "antigravity_sch_about",
-						"title": "About...",
-						"registerFn": "about"
-					}
-				]
-			}
-		]
-	}
+	"headerMenus": {}
 }

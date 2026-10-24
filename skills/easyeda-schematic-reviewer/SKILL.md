@@ -60,6 +60,12 @@ python -c "import sys, pathlib; sys.path.insert(0, r'C:\Projects\easyeda-with-ge
 
 ## Audit Workflow for the AI Agent
 
+### Step 0: Ensure Schematic and PCB Tabs Are Open
+Before initiating an on-demand live audit, always ask or confirm with the user:
+> *"Please ensure both your **Schematic** and **PCB** tabs are open in EasyEDA Pro so we can perform physical layout decoupling proximity analysis alongside schematic rule checks."*
+* If both are open, the headless background bridge captures both schematic netlists and physical pad geometry.
+* If only the schematic is open, the bridge captures the schematic and reports an advisory notice to open the PCB tab for physical distance metrics.
+
 ### Step 1: Run the Audit Tool
 Call `audit_schematic(schematic_path="live")` (or the Python fallback command above) to pull the active EasyEDA Pro schematic and write `review_report.md`.
 
@@ -156,11 +162,21 @@ Inspect Section 3 ("ICs & Peripherals") in `review_report.md`:
   - Verify MCU pins assigned to `USART_TX` / `USART_RX` support hardware UART AF.
   - 🔴 **CRITICAL DEFECT:** If a peripheral signal is routed to an MCU pin lacking that alternate function in silicon, flag as an unroutable peripheral!
 
-#### 6. Power Distribution & Decoupling
-* For every IC, LDO, and RF module:
-  - Verify bulk capacitor (e.g. $10\,\mu\text{F}$) on power entry.
-  - Verify high-frequency bypass capacitor ($100\,\text{nF}$) close to each $V_{\text{DD}}$ / $V_{\text{CC}}$ pin with low-impedance ground return to `GND`.
-  - For RF transceivers (e.g. LoRa SX1262 / Ra-01), verify adequate peak current capability ($>120\,\text{mA}$) and transient bypass to avoid transmit reset.
+#### 6. Power Distribution & Physical PCB Decoupling Proximity (Section 3 & Decoupling Table)
+* **Decoupling is Pin-Driven, Not Name-Driven:**
+  - Decoupling capacitors operate across the physical loop between the IC power pin pad and the IC ground pin pad, regardless of whether the net is named `3V3`, `LORAON`, `VS`, or an auto-generated net name like `$1N3730`.
+* **Loop Inductance & Physical Distance Limits:**
+  - High-frequency bypass relies on minimizing total loop inductance ($\approx 1\,\text{nH/mm}$). A capacitor $>8-10\,\text{mm}$ away provides almost zero high-frequency bypass for sub-nanosecond switching edges.
+  - $\le 3.0\,\text{mm}$ (Same Layer): 🟢 **Dedicated Local Bypass**. Provides low ESL required for fast digital transients and RF power amplifier bursts.
+  - $3.0 - 8.0\,\text{mm}$: 🟡 **Secondary / Sub-circuit Decoupling**. Acceptable for bulk charge storage ($10\,\mu\text{F}$), but inadequate on its own for high-speed digital clocks or ADC reference rails.
+  - $> 8.0 - 10.0\,\text{mm}$: 🔴 **Remote Rail / Missing Local Bypass**. Trace inductance isolates the capacitor from fast transient currents. Flag as a critical decoupling omission!
+* **Layer Transitions (Via Return):**
+  - If a capacitor is placed on the opposite layer (e.g. IC on Top Layer, Cap on Bottom Layer), vias add $\approx 0.5 - 1.2\,\text{nH}$ inductance each. Verify that both the power via and the ground via are positioned immediately adjacent to their respective pads to minimize loop area.
+* **Layout vs Schematic Swap Analysis:**
+  - Inspect the **Decoupling Proximity Table** (`Schematic Intent Cap` vs `Nearest PCB Cap` columns).
+  - When the designer drew a bulk capacitor (e.g. C20, $10\,\mu\text{F}$) adjacent to an IC pin in the schematic, but on the PCB placed a high-frequency bypass cap (e.g. C19, $100\,\text{nF}$) close to the pad ($1.8\,\text{mm}$) and the bulk cap further away ($14.1\,\text{mm}$):
+    - 🟢 **Optimal PCB Layout:** This is good engineering practice! Smaller package/capacitance ($100\,\text{nF}$ in 0402/0603) has lower parasitic inductance and must be placed as close as possible to the IC power pin, while bulk storage ($10\,\mu\text{F}$) can tolerate a longer trace.
+    - 🔴 **Inverted Swap:** If the designer placed a large $10\,\mu\text{F}$ electrolytic/tantalum or remote capacitor right at the pin while leaving the $100\,\text{nF}$ bypass capacitor $15\,\text{mm}$ away, flag this as an unfavorable placement that degrades high-frequency noise rejection.
 
 ### Step 4: Deliver the Visual Report Artifact
 Write the complete output into a dedicated user-facing Markdown artifact:

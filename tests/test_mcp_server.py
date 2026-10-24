@@ -312,3 +312,147 @@ def test_archive_stale_payload_lifecycle():
     # Clean up test stale file
     if _STALE_PAYLOAD_FILE.exists():
         _STALE_PAYLOAD_FILE.unlink()
+
+
+def test_pcb_geometry_ingestion_and_decoupling_proximity():
+    from src.easyeda.server import _build_graph_from_payload
+    from src.easyeda.reporter import generate_schematic_report
+    from src.easyeda.parts_manager import PartsManager
+
+    payload = {
+        "project_name": "Decoupling_Proximity_Test",
+        "sch_open": True,
+        "pcb_open": True,
+        "components": [
+            {
+                "ref_des": "U8",
+                "value": "INA226",
+                "package": "VSSOP-10",
+                "pins": [
+                    {"number": "1", "name": "IN+", "net": "SENSE_P"},
+                    {"number": "2", "name": "GND", "net": "GND"},
+                    {"number": "6", "name": "VS", "net": "3V3"}
+                ]
+            },
+            {
+                "ref_des": "C19",
+                "value": "100nF",
+                "package": "0402",
+                "pins": [
+                    {"number": "1", "name": "1", "net": "3V3"},
+                    {"number": "2", "name": "2", "net": "GND"}
+                ]
+            },
+            {
+                "ref_des": "C20",
+                "value": "10uF",
+                "package": "0805",
+                "pins": [
+                    {"number": "1", "name": "1", "net": "3V3"},
+                    {"number": "2", "name": "2", "net": "GND"}
+                ]
+            }
+        ],
+        "bom_data": {
+            "U8": {"ref_des": "U8", "value": "INA226", "sch_x": 100.0, "sch_y": 100.0},
+            "C19": {"ref_des": "C19", "value": "100nF", "sch_x": 200.0, "sch_y": 100.0},
+            "C20": {"ref_des": "C20", "value": "10uF", "sch_x": 105.0, "sch_y": 100.0}
+        },
+        "pcb_components": [
+            {
+                "ref_des": "U8",
+                "x": 50.0,
+                "y": 50.0,
+                "layer": 1,
+                "rotation": 0.0,
+                "pads": [
+                    {"pad_number": "2", "net": "GND", "x": 50.0, "y": 52.0},
+                    {"pad_number": "6", "net": "3V3", "x": 50.0, "y": 50.0}
+                ]
+            },
+            {
+                "ref_des": "C19",
+                "x": 51.5,
+                "y": 51.0,
+                "layer": 1,
+                "rotation": 0.0,
+                "pads": [
+                    {"pad_number": "1", "net": "3V3", "x": 51.5, "y": 51.0},
+                    {"pad_number": "2", "net": "GND", "x": 52.5, "y": 51.0}
+                ]
+            },
+            {
+                "ref_des": "C20",
+                "x": 60.0,
+                "y": 60.0,
+                "layer": 1,
+                "rotation": 0.0,
+                "pads": [
+                    {"pad_number": "1", "net": "3V3", "x": 60.0, "y": 60.0},
+                    {"pad_number": "2", "net": "GND", "x": 62.0, "y": 60.0}
+                ]
+            }
+        ]
+    }
+
+    graph = _build_graph_from_payload(json.dumps(payload))
+    assert graph.pcb_open is True
+    assert "U8" in graph.pcb_components
+    assert "C19" in graph.pcb_components
+    assert "C20" in graph.pcb_components
+
+    report = generate_schematic_report(graph, PartsManager())
+
+    # Proximity table headers
+    assert "#### Decoupling Proximity & Layout Analysis" in report
+    assert "| IC Pin | Power Net | Nearest PCB Cap | Physical Distance | Cap Value | Layer | Schematic Intent Cap | Status & Analysis |" in report
+
+    # Verify U8 pin 6 distance and nearest cap
+    assert "Pin 6" in report
+    assert "3V3" in report
+    assert "C19" in report
+    assert "1.8 mm" in report
+    assert "Dedicated Local Bypass" in report
+
+    # Verify Layout Swap detected (C19 placed local on PCB, but C20 drawn adjacent in schematic)
+    assert "Layout Swap" in report
+    assert "C20" in report
+    assert "14.1 mm" in report or "14.1mm" in report
+
+
+def test_pcb_not_open_warning():
+    from src.easyeda.server import _build_graph_from_payload
+    from src.easyeda.reporter import generate_schematic_report
+    from src.easyeda.parts_manager import PartsManager
+
+    payload = {
+        "project_name": "No_PCB_Test",
+        "sch_open": True,
+        "pcb_open": False,
+        "components": [
+            {
+                "ref_des": "U8",
+                "value": "INA226",
+                "pins": [
+                    {"number": "2", "name": "GND", "net": "GND"},
+                    {"number": "6", "name": "VS", "net": "3V3"}
+                ]
+            },
+            {
+                "ref_des": "C19",
+                "value": "100nF",
+                "pins": [
+                    {"number": "1", "name": "1", "net": "3V3"},
+                    {"number": "2", "name": "2", "net": "GND"}
+                ]
+            }
+        ]
+    }
+
+    graph = _build_graph_from_payload(json.dumps(payload))
+    assert graph.pcb_open is False
+
+    report = generate_schematic_report(graph, PartsManager())
+    assert "Physical PCB Layout Not Captured" in report
+    assert "Open both the Schematic and PCB tabs in EasyEDA Pro" in report
+

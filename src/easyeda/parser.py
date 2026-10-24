@@ -83,13 +83,18 @@ def parse_schematic_json(source: Union[str, Path, dict]) -> SchematicGraph:
         value = comp_data.get("value", "")
         comp_type = comp_data.get("type") or infer_component_type(ref_des, value)
 
+        sch_x = float(comp_data["sch_x"]) if "sch_x" in comp_data and comp_data["sch_x"] is not None else None
+        sch_y = float(comp_data["sch_y"]) if "sch_y" in comp_data and comp_data["sch_y"] is not None else None
+
         comp = Component(
             ref_des=ref_des,
             value=value,
             package=comp_data.get("package", ""),
             lcsc_id=comp_data.get("lcsc_id"),
             datasheet=comp_data.get("datasheet"),
-            comp_type=comp_type
+            comp_type=comp_type,
+            sch_x=sch_x,
+            sch_y=sch_y
         )
 
         for pin_data in comp_data.get("pins", []):

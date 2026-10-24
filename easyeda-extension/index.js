@@ -19,9 +19,7 @@ var edaEsbuildExportName = (() => {
 
   var src_exports = {};
   __export(src_exports, {
-    about: () => about,
     activate: () => activate,
-    auditWithAntigravity: () => auditWithAntigravity,
     deactivate: () => deactivate
   });
 
@@ -30,32 +28,14 @@ var edaEsbuildExportName = (() => {
   const TIMER_ID = "antigravity_mcp_poll_timer";
   let isPolling = false;
 
-  function showDialog(message, title = "Antigravity Reviewer") {
-    try {
-      if (typeof eda !== "undefined" && eda.sys_Dialog && typeof eda.sys_Dialog.showInformationMessage === "function") {
-        eda.sys_Dialog.showInformationMessage(message, title);
-        return;
-      }
-    } catch (e) {}
-    if (typeof alert === "function") {
-      alert(title + "\n\n" + message);
-    }
-  }
-
-  function showToast(message, type = "info") {
-    try {
-      if (typeof eda !== "undefined" && eda.sys_Message && typeof eda.sys_Message.showToastMessage === "function") {
-        eda.sys_Message.showToastMessage(message, type);
-      }
-    } catch (e) {}
-  }
-
   async function extractComponentMetadata() {
     const bomMeta = {};
+    let schOpen = false;
     if (typeof eda !== "undefined" && eda.sch_PrimitiveComponent && typeof eda.sch_PrimitiveComponent.getAll === "function") {
       try {
         const comps = await eda.sch_PrimitiveComponent.getAll(undefined, true);
-        if (Array.isArray(comps)) {
+        if (Array.isArray(comps) && comps.length > 0) {
+          schOpen = true;
           for (const c of comps) {
             const des = typeof c.getState_Designator === "function" ? c.getState_Designator() : (c.designator || "");
             if (!des) continue;
@@ -63,21 +43,79 @@ var edaEsbuildExportName = (() => {
             const pkg = typeof c.getState_Package === "function" ? c.getState_Package() : (c.package || c.footprint || "");
             const lcsc = typeof c.getState_SupplierId === "function" ? c.getState_SupplierId() : (c.supplierId || c.supplierPart || c.lcscPart || "");
             const sheet = typeof c.getState_Datasheet === "function" ? c.getState_Datasheet() : (c.datasheet || "");
+            const x = typeof c.getState_X === "function" ? c.getState_X() : 0;
+            const y = typeof c.getState_Y === "function" ? c.getState_Y() : 0;
             bomMeta[des] = {
               ref_des: des,
               value: String(val || ""),
               footprint: typeof pkg === "string" ? pkg : "",
               lcsc_id: String(lcsc || ""),
-              datasheet: String(sheet || "")
+              datasheet: String(sheet || ""),
+              sch_x: x,
+              sch_y: y
             };
           }
         }
       } catch (e) {}
     }
-    return bomMeta;
+    return { bomMeta, schOpen };
   }
 
-  async function captureAndSendSchematic(silent = true) {
+  async function extractPcbGeometry() {
+    const pcbData = {
+      pcb_open: false,
+      components: []
+    };
+    if (typeof eda !== "undefined" && eda.pcb_PrimitiveComponent && typeof eda.pcb_PrimitiveComponent.getAll === "function") {
+      try {
+        const pcbComps = await eda.pcb_PrimitiveComponent.getAll();
+        if (Array.isArray(pcbComps) && pcbComps.length > 0) {
+          pcbData.pcb_open = true;
+          for (const c of pcbComps) {
+            const des = typeof c.getState_Designator === "function" ? c.getState_Designator() : (c.designator || "");
+            if (!des) continue;
+            const x = typeof c.getState_X === "function" ? c.getState_X() : 0;
+            const y = typeof c.getState_Y === "function" ? c.getState_Y() : 0;
+            const layer = typeof c.getState_Layer === "function" ? c.getState_Layer() : 1;
+            const rot = typeof c.getState_Rotation === "function" ? c.getState_Rotation() : 0;
+
+            const pads = [];
+            if (typeof c.getAllPins === "function") {
+              try {
+                const pins = await c.getAllPins();
+                if (Array.isArray(pins)) {
+                  for (const p of pins) {
+                    const padNum = typeof p.getState_PadNumber === "function" ? p.getState_PadNumber() : (p.number || "");
+                    const padNet = typeof p.getState_Net === "function" ? p.getState_Net() : (p.net || "");
+                    const padX = typeof p.getState_X === "function" ? p.getState_X() : x;
+                    const padY = typeof p.getState_Y === "function" ? p.getState_Y() : y;
+                    pads.push({
+                      pad_number: String(padNum),
+                      net: String(padNet || ""),
+                      x: padX,
+                      y: padY
+                    });
+                  }
+                }
+              } catch (pinErr) {}
+            }
+
+            pcbData.components.push({
+              ref_des: des,
+              x: x,
+              y: y,
+              layer: layer,
+              rotation: rot,
+              pads: pads
+            });
+          }
+        }
+      } catch (pcbErr) {}
+    }
+    return pcbData;
+  }
+
+  async function captureAndSendSchematic() {
     try {
       let netlistText = null;
       let bomCsv = null;
@@ -117,7 +155,7 @@ var edaEsbuildExportName = (() => {
         }
       }
 
-      // 3. Query live BOM metadata (LCSC IDs, MPNs, Datasheet URLs)
+      // 3. Query live BOM metadata
       if (typeof eda !== "undefined" && eda.sch_ManufactureData && typeof eda.sch_ManufactureData.getBomFile === "function") {
         try {
           const bomFile = await eda.sch_ManufactureData.getBomFile("bom", "csv");
@@ -131,7 +169,8 @@ var edaEsbuildExportName = (() => {
         } catch (err) {}
       }
 
-      const bomMeta = await extractComponentMetadata();
+      const { bomMeta, schOpen } = await extractComponentMetadata();
+      const pcbData = await extractPcbGeometry();
 
       let payload = null;
       if (netlistText && netlistText.length > 10) {
@@ -139,11 +178,17 @@ var edaEsbuildExportName = (() => {
           project_name: "EasyEDA_Active_Design",
           netlist_text: netlistText,
           bom_csv: bomCsv || "",
-          bom_data: bomMeta
+          bom_data: bomMeta,
+          sch_open: schOpen,
+          pcb_open: pcbData.pcb_open,
+          pcb_components: pcbData.components
         };
       } else if (Object.keys(bomMeta).length > 0) {
         payload = {
           project_name: "EasyEDA_Active_Design",
+          sch_open: schOpen,
+          pcb_open: pcbData.pcb_open,
+          pcb_components: pcbData.components,
           components: Object.values(bomMeta).map((m) => ({
             ref_des: m.ref_des,
             value: m.value,
@@ -156,12 +201,6 @@ var edaEsbuildExportName = (() => {
       }
 
       if (!payload) {
-        if (!silent) {
-          showDialog(
-            "Could not extract active schematic data. Please make sure a schematic sheet is currently open in the editor.",
-            "Antigravity Reviewer"
-          );
-        }
         return false;
       }
 
@@ -182,48 +221,8 @@ var edaEsbuildExportName = (() => {
         });
       }
 
-      if (resp && resp.status && resp.status >= 400) {
-        let errDetail = "HTTP " + resp.status;
-        try {
-          if (typeof resp.text === "function") {
-            errDetail += " - " + (await resp.text());
-          }
-        } catch (e) {}
-        throw new Error("Local MCP server returned " + errDetail);
-      }
-
-      let data = {};
-      try {
-        if (typeof resp.json === "function") {
-          data = await resp.json();
-        } else if (typeof resp.text === "function") {
-          data = JSON.parse(await resp.text());
-        } else if (typeof resp === "string") {
-          data = JSON.parse(resp);
-        } else if (resp && typeof resp === "object") {
-          data = resp;
-        }
-      } catch (parseErr) {
-        data = { status: "success" };
-      }
-
-      const count = data.components_count !== undefined ? data.components_count : (payload.components ? payload.components.length : "active");
-      if (silent) {
-        showToast("Antigravity MCP pulled live schematic (" + count + " components)", "info");
-      } else {
-        showDialog(
-          "Antigravity Audit Complete!\nEvaluated " + count + " components.\n\nBackground MCP Pull Bridge is also active — Antigravity can now pull your schematic automatically whenever you ask!",
-          "Antigravity Audit Complete"
-        );
-      }
       return true;
     } catch (err) {
-      if (!silent) {
-        showDialog(
-          "Could not connect to local Antigravity receiver (" + err.message + ").\n\nPlease make sure the Antigravity MCP server or live receiver is running on http://127.0.0.1:8765!",
-          "Connection Error"
-        );
-      }
       return false;
     }
   }
@@ -253,7 +252,7 @@ var edaEsbuildExportName = (() => {
           }
         }
         if (data && (data.command === "pull_schematic" || (typeof data === "string" && data.indexOf("pull_schematic") !== -1))) {
-          await captureAndSendSchematic(true);
+          await captureAndSendSchematic();
         }
       }
     } catch (e) {
@@ -273,9 +272,9 @@ var edaEsbuildExportName = (() => {
 
   function activate(status, arg) {
     startMcpPullBridge();
-    // Also perform an initial silent sync when a schematic editor opens
-    if (status === "onEditorSchematic" || status === "onProjectOpened") {
-      captureAndSendSchematic(true);
+    // Perform a silent sync when editors open
+    if (status === "onEditorSchematic" || status === "onEditorPcb" || status === "onProjectOpened") {
+      captureAndSendSchematic();
     }
   }
 
@@ -285,19 +284,6 @@ var edaEsbuildExportName = (() => {
         eda.sys_Timer.clearIntervalTimer(TIMER_ID);
       }
     } catch (e) {}
-  }
-
-  function about() {
-    startMcpPullBridge();
-    showDialog(
-      "Antigravity Schematic Reviewer v1.1.0\n\nAuto-Pull MCP Bridge: Active (http://127.0.0.1:8765)\nAntigravity can pull your open EasyEDA Pro schematic on demand without manual menu clicks.",
-      "About Antigravity Reviewer"
-    );
-  }
-
-  async function auditWithAntigravity() {
-    startMcpPullBridge();
-    await captureAndSendSchematic(false);
   }
 
   // Ensure the background poll timer starts immediately whenever the script is loaded
