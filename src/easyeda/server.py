@@ -9,7 +9,7 @@ from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-from .models import SchematicGraph, PcbPad, PcbComponent
+from .models import SchematicGraph, PcbPad, PcbComponent, Component, Pin
 from .parser import parse_schematic_json, parse_protel_netlist
 from .datasheet_extractor import parse_bom, merge_bom_into_graph
 from .parts_manager import PartsManager
@@ -100,6 +100,36 @@ def _build_graph_from_payload(raw_text: str) -> SchematicGraph:
                                 )
                                 pcb_c.pads[p_pad.pad_number] = p_pad
                         graph.pcb_components[pcb_c.ref_des] = pcb_c
+
+            # Enrich component pins and nets from PCB pads when schematic pins/nets are missing
+            pm = PartsManager()
+            for ref_des, comp in graph.components.items():
+                if ref_des in graph.pcb_components:
+                    pcb_c = graph.pcb_components[ref_des]
+                    if not comp.pins and pcb_c.pads:
+                        for pad in pcb_c.pads.values():
+                            pin = Pin(
+                                number=pad.pad_number,
+                                name=pad.pad_number,
+                                net=pad.net,
+                            )
+                            comp.add_pin(pin)
+                            graph._register_pin_in_net(pin)
+                    elif comp.pins and pcb_c.pads:
+                        for pin in comp.pins.values():
+                            if not pin.net and pin.number in pcb_c.pads:
+                                pad = pcb_c.pads[pin.number]
+                                pin.net = pad.net
+                                graph._register_pin_in_net(pin)
+
+            # Re-enrich pin functional names from cached PartProfiles if generic
+            for ref_des, comp in graph.components.items():
+                if comp.lcsc_id:
+                    prof = pm.get_profile(comp.lcsc_id)
+                    if prof and prof.pin_map:
+                        for pin in comp.pins.values():
+                            if (pin.name in (pin.number, "", None)) and str(pin.number) in prof.pin_map:
+                                pin.name = str(prof.pin_map[str(pin.number)])
     else:
         graph = parse_protel_netlist(stripped)
         graph.source_path = "EasyEDA Pro Live Bridge (Protel Wirelist)"

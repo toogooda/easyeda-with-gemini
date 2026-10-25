@@ -163,7 +163,9 @@ def generate_decoupling_proximity_section(comp: Component, graph: SchematicGraph
                 c_x = c_pad.x if c_pad else pcb_c.x
                 c_y = c_pad.y if c_pad else pcb_c.y
                 c_layer = pcb_c.layer
-                dist = math.sqrt((c_x - ic_x)**2 + (c_y - ic_y)**2)
+                raw_dist = math.sqrt((c_x - ic_x)**2 + (c_y - ic_y)**2)
+                # In EasyEDA Pro PCB API coordinates, values > 50 are in mils (0.0254 mm/mil)
+                dist = raw_dist * 0.0254 if raw_dist > 50.0 else raw_dist
                 cap_distances.append((c, dist, c_layer))
 
         if not cap_distances:

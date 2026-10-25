@@ -45,6 +45,25 @@ var edaEsbuildExportName = (() => {
             const sheet = typeof c.getState_Datasheet === "function" ? c.getState_Datasheet() : (c.datasheet || "");
             const x = typeof c.getState_X === "function" ? c.getState_X() : 0;
             const y = typeof c.getState_Y === "function" ? c.getState_Y() : 0;
+            const schPins = [];
+            if (typeof c.getAllPins === "function") {
+              try {
+                const pins = await c.getAllPins();
+                if (Array.isArray(pins)) {
+                  for (const p of pins) {
+                    const pinNum = typeof p.getState_PinNumber === "function" ? p.getState_PinNumber() : (p.number || "");
+                    const pinName = typeof p.getState_Name === "function" ? p.getState_Name() : (p.name || "");
+                    const pinNet = typeof p.getState_Net === "function" ? p.getState_Net() : (p.net || "");
+                    schPins.push({
+                      pin_number: String(pinNum),
+                      pin_name: String(pinName || pinNum),
+                      net: String(pinNet || "")
+                    });
+                  }
+                }
+              } catch (pinErr) {}
+            }
+
             bomMeta[des] = {
               ref_des: des,
               value: String(val || ""),
@@ -52,7 +71,8 @@ var edaEsbuildExportName = (() => {
               lcsc_id: String(lcsc || ""),
               datasheet: String(sheet || ""),
               sch_x: x,
-              sch_y: y
+              sch_y: y,
+              pins: schPins
             };
           }
         }
@@ -117,85 +137,26 @@ var edaEsbuildExportName = (() => {
 
   async function captureAndSendSchematic() {
     try {
-      let netlistText = null;
-      let bomCsv = null;
-
-      // 1. Query live netlist from active schematic
-      if (typeof eda !== "undefined" && eda.sch_ManufactureData && typeof eda.sch_ManufactureData.getNetlistFile === "function") {
-        for (const fmt of ["Allegro", "Protel2"]) {
-          try {
-            const netlistFile = await eda.sch_ManufactureData.getNetlistFile("schematic", fmt);
-            if (netlistFile) {
-              if (typeof netlistFile.text === "function") {
-                netlistText = await netlistFile.text();
-              } else if (typeof netlistFile === "string") {
-                netlistText = netlistFile;
-              }
-              if (netlistText && netlistText.length > 10) {
-                break;
-              }
-            }
-          } catch (err) {}
-        }
-      }
-
-      // 2. Fallback to SCH_Netlist.getNetlist
-      if ((!netlistText || netlistText.length < 10) && typeof eda !== "undefined" && eda.sch_Netlist && typeof eda.sch_Netlist.getNetlist === "function") {
-        for (const fmt of ["Allegro", "Protel2"]) {
-          try {
-            const res = await eda.sch_Netlist.getNetlist(fmt);
-            if (typeof res === "string" && res.length > 10) {
-              netlistText = res;
-              break;
-            } else if (res && typeof res.text === "function") {
-              netlistText = await res.text();
-              if (netlistText && netlistText.length > 10) break;
-            }
-          } catch (err) {}
-        }
-      }
-
-      // 3. Query live BOM metadata
-      if (typeof eda !== "undefined" && eda.sch_ManufactureData && typeof eda.sch_ManufactureData.getBomFile === "function") {
-        try {
-          const bomFile = await eda.sch_ManufactureData.getBomFile("bom", "csv");
-          if (bomFile) {
-            if (typeof bomFile.text === "function") {
-              bomCsv = await bomFile.text();
-            } else if (typeof bomFile === "string") {
-              bomCsv = bomFile;
-            }
-          }
-        } catch (err) {}
-      }
-
       const { bomMeta, schOpen } = await extractComponentMetadata();
       const pcbData = await extractPcbGeometry();
 
       let payload = null;
-      if (netlistText && netlistText.length > 10) {
-        payload = {
-          project_name: "EasyEDA_Active_Design",
-          netlist_text: netlistText,
-          bom_csv: bomCsv || "",
-          bom_data: bomMeta,
-          sch_open: schOpen,
-          pcb_open: pcbData.pcb_open,
-          pcb_components: pcbData.components
-        };
-      } else if (Object.keys(bomMeta).length > 0) {
+      if (Object.keys(bomMeta).length > 0 || (pcbData.components && pcbData.components.length > 0)) {
         payload = {
           project_name: "EasyEDA_Active_Design",
           sch_open: schOpen,
           pcb_open: pcbData.pcb_open,
           pcb_components: pcbData.components,
+          bom_data: bomMeta,
           components: Object.values(bomMeta).map((m) => ({
             ref_des: m.ref_des,
             value: m.value,
             package: m.footprint,
             lcsc_id: m.lcsc_id,
             datasheet: m.datasheet,
-            pins: []
+            sch_x: m.sch_x,
+            sch_y: m.sch_y,
+            pins: m.pins || []
           }))
         };
       }
