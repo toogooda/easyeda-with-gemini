@@ -142,9 +142,15 @@ def reevaluate_live_report(pm: Optional[PartsManager] = None) -> Optional[str]:
     if pm is None:
         pm = PartsManager()
 
-    if _LAST_LIVE_GRAPH is None and _CACHE_PAYLOAD_FILE.exists():
+    target_payload = None
+    if _CACHE_PAYLOAD_FILE.exists():
+        target_payload = _CACHE_PAYLOAD_FILE
+    elif _STALE_PAYLOAD_FILE.exists():
+        target_payload = _STALE_PAYLOAD_FILE
+
+    if target_payload is not None:
         try:
-            raw_text = _CACHE_PAYLOAD_FILE.read_text(encoding="utf-8")
+            raw_text = target_payload.read_text(encoding="utf-8")
             if raw_text.strip():
                 _LAST_LIVE_GRAPH = _build_graph_from_payload(raw_text)
         except Exception:
@@ -164,6 +170,8 @@ def reevaluate_live_report(pm: Optional[PartsManager] = None) -> Optional[str]:
         return _LAST_LIVE_REPORT
     if _CACHE_REPORT_FILE.exists():
         return _CACHE_REPORT_FILE.read_text(encoding="utf-8")
+    if _STALE_REPORT_FILE.exists():
+        return _STALE_REPORT_FILE.read_text(encoding="utf-8")
     return None
 
 
@@ -368,6 +376,8 @@ def audit_schematic(schematic_path: Optional[str] = None, bom_path: Optional[str
 
     if not schematic_path or schematic_path.lower() == "live":
         pulled_report = request_live_pull(timeout=5.0)
+        if pulled_report:
+            return pulled_report
         report = reevaluate_live_report(pm)
         if report:
             return report
