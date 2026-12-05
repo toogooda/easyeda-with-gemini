@@ -5,6 +5,7 @@ import pytest
 
 from src.easyeda.server import (
     audit_schematic,
+    reevaluate_live_report,
     get_part_profile,
     save_part_profile,
     get_datasheet,
@@ -13,6 +14,7 @@ from src.easyeda.server import (
     archive_stale_payload,
     _CACHE_PAYLOAD_FILE,
     _STALE_PAYLOAD_FILE,
+    _CACHE_REPORT_FILE,
 )
 
 FIXTURE_PATH = Path(__file__).parent / "fixtures" / "test_schematic.json"
@@ -23,38 +25,36 @@ REAL_BOM_PATH = Path(__file__).parent / "BOM_RemoteNode_Schematic_2026-10-17.xls
 def test_audit_schematic_fixture():
     report = audit_schematic(str(FIXTURE_PATH))
     assert isinstance(report, str)
-    assert "# Schematic Review Report: TestBench_Board" in report
+    assert "# Schematic & PCB Telemetry Report: TestBench_Board" in report
 
     # Check provenance metadata
     assert "**Source:**" in report
     assert "**Components:**" in report
     assert "**Nets:**" in report
+    assert "**PCB Geometry Captured:** `No`" in report
 
-    # Check that Summary of Issues is upfront (before Section 1)
-    summary_pos = report.index("## Summary of Issues")
-    sec1_pos = report.index("## 1. Diodes & LEDs")
-    assert summary_pos < sec1_pos, "Summary of Issues must appear before Section 1"
+    # Pure factual telemetry: zero automated pass/fail judgments or issue summaries
+    assert "## Summary of Issues" not in report
+    assert "🔴" not in report
+    assert "🟡" not in report
+    assert "🟢" not in report
 
-    # Check section headers
-    assert "## 1. Diodes & LEDs" in report
-    assert "## 2. Transistors & FETs" in report
-    assert "## 3. ICs & Peripherals" in report
-    assert "## 4. Microcontrollers & Bus Pin Mapping" in report
-    assert "#### Bus Peripheral Pin Mapping" in report
+    # Check factual section headers in order
+    sec0_pos = report.index("## 0. Active Component Profile Inventory")
+    sec1_pos = report.index("## 1. Diodes, LEDs & Protection Devices (Pin & Net Telemetry)")
+    sec2_pos = report.index("## 2. Transistors & Switching FETs (Pin & Net Telemetry)")
+    sec3_pos = report.index("## 3. Integrated Circuits, Regulators & Peripherals")
+    sec4_pos = report.index("## 4. Microcontrollers & Clock Sources")
+    assert sec0_pos < sec1_pos < sec2_pos < sec3_pos < sec4_pos
 
-    # Check critical findings caught
-    assert "🔴 **CRITICAL" in report
-    assert "D2" in report  # backwards flyback
-    assert "LED2" in report  # missing resistor
-    assert "CAN1" in report or "PA11" in report  # swapped CAN transceiver
-
-    # Check warnings
-    assert "🟡 **WARNING" in report
-    assert "Q2" in report  # base resistor warning
-
-    # Check I2C detection
-    assert "0x48" in report
+    # Check key components & nets are exposed factually
+    assert "D2" in report
+    assert "LED2" in report
+    assert "Q2" in report
+    assert "U1" in report
     assert "U2" in report
+    assert "PA11" in report
+    assert "0x48" in report
 
 
 def test_audit_schematic_real_project():
@@ -63,23 +63,19 @@ def test_audit_schematic_real_project():
 
     report = audit_schematic(str(REAL_TEL_PATH), str(REAL_BOM_PATH))
     assert isinstance(report, str)
+    assert "# Schematic & PCB Telemetry Report:" in report
     assert "**Source:**" in report
     assert "**BOM:**" in report
-    assert "## Summary of Issues" in report
-    assert report.index("## Summary of Issues") < report.index("## 1. Diodes & LEDs")
-    assert "## 1. Diodes & LEDs" in report
-    assert "## 2. Transistors & FETs" in report
-    assert "## 4. Microcontrollers & Bus Pin Mapping" in report
+    assert "## Summary of Issues" not in report
+    assert "## 0. Active Component Profile Inventory" in report
+    assert "## 1. Diodes, LEDs & Protection Devices (Pin & Net Telemetry)" in report
+    assert "## 2. Transistors & Switching FETs (Pin & Net Telemetry)" in report
+    assert "## 3. Integrated Circuits, Regulators & Peripherals" in report
+    assert "## 4. Microcontrollers & Clock Sources" in report
 
-    # Verify bus peripheral pin mapping on real project
-    assert "#### Bus Peripheral Pin Mapping" in report
-    assert "| SPI |" in report
-    assert "| I2C |" in report
-    assert "| UART |" in report
+    # Verify factual pin/net connections on real project
     assert "LORASCK" in report
-    assert "U2 (Ra-01SCH-P)" in report
-
-    # Verify real crystals detected
+    assert "Ra-01SCH-P" in report
     assert "8MHz" in report
     assert "32.768kHz" in report
     assert "R2" in report or "R4" in report
@@ -113,9 +109,10 @@ def test_live_extension_http_receiver():
         assert res_data["status"] == "success"
         assert res_data["components_count"] >= 15
 
-    # Check that audit_schematic("live") now returns the report
-    live_report = audit_schematic("live")
-    assert "# Schematic Review Report: TestBench_Board" in live_report
+    # Check that reevaluate_live_report now returns the telemetry report
+    live_report = reevaluate_live_report()
+    assert live_report is not None
+    assert "# Schematic & PCB Telemetry Report: TestBench_Board" in live_report
 
     server.shutdown()
 
@@ -145,8 +142,9 @@ def test_live_extension_netlist_text_payload():
         assert res_data["status"] == "success"
         assert res_data["components_count"] > 0
 
-    live_report = audit_schematic("live")
-    assert "# Schematic Review Report: Live_RemoteNode" in live_report
+    live_report = reevaluate_live_report()
+    assert live_report is not None
+    assert "# Schematic & PCB Telemetry Report: Live_RemoteNode" in live_report
 
     server.shutdown()
 
@@ -183,8 +181,9 @@ def test_live_extension_chunked_encoding():
     assert res_data["components_count"] > 0
     conn.close()
 
-    live_report = audit_schematic("live")
-    assert "# Schematic Review Report: Chunked_RemoteNode" in live_report
+    live_report = reevaluate_live_report()
+    assert live_report is not None
+    assert "# Schematic & PCB Telemetry Report: Chunked_RemoteNode" in live_report
 
     server.shutdown()
 
@@ -232,7 +231,7 @@ def test_antigravity_initiated_on_demand_pull():
     server.shutdown()
 
     assert report is not None
-    assert "# Schematic Review Report: OnDemand_Pulled_Board" in report
+    assert "# Schematic & PCB Telemetry Report: OnDemand_Pulled_Board" in report
 
 
 def test_save_part_profile_and_reload():
@@ -268,13 +267,12 @@ def test_zero_suppression_includes_d1_u4_u6_and_pin_tables():
     assert "SP720ABTG" in report
     assert "TVS_ARRAY" in report
 
-    # U4 and U6 included in Section 3 with pin tables and decoupling
+    # U4 and U6 included in Section 3 with factual pin tables
     assert "### U4: HT7350-1" in report
     assert "### U6: HT7333" in report
-    assert "Power pin VIN" in report
-    assert "Power pin VOUT" in report
-    assert "Connected Net" in report
-    assert "Capacitance to GND" in report
+    assert "| Pin # | Pin Name | Connected Net | Capacitors to GND on Net | Peer Connections on Net |" in report
+    assert "| 2 | VIN |" in report
+    assert "| 3 | VOUT |" in report
 
 
 def test_transistor_telemetry_table_exposes_physical_pins():
@@ -283,9 +281,9 @@ def test_transistor_telemetry_table_exposes_physical_pins():
 
     report = audit_schematic(str(REAL_TEL_PATH), str(REAL_BOM_PATH))
     # Section 2 Transistor table header asserts
-    assert "Base / Gate" in report
-    assert "Collector / Drain" in report
-    assert "Emitter / Source" in report
+    assert "## 2. Transistors & Switching FETs (Pin & Net Telemetry)" in report
+    assert "Pin Connections (`Pin # (Role) -> Net`)" in report
+    assert "Peer Connections per Pin Net" in report
 
     # Verify Q1 (B772) physical pinout telemetry is explicitly visible
     assert "Q1" in report
@@ -403,21 +401,19 @@ def test_pcb_geometry_ingestion_and_decoupling_proximity():
 
     report = generate_schematic_report(graph, PartsManager())
 
-    # Proximity table headers
-    assert "#### Decoupling Proximity & Layout Analysis" in report
-    assert "| IC Pin | Power Net | Nearest PCB Cap | Physical Distance | Cap Value | Layer | Schematic Intent Cap | Status & Analysis |" in report
+    # Proximity table headers (factual telemetry, zero automated judgments)
+    assert "#### Physical PCB Decoupling Proximity Telemetry" in report
+    assert "| IC Pin | Net | Nearest PCB Cap (Pad-to-Pad) | Distance (mm) | Cap Value | PCB Layer | Schematic-Closest Cap | All Caps on Net (Pad-to-Pad mm) |" in report
 
     # Verify U8 pin 6 distance and nearest cap
-    assert "Pin 6" in report
+    assert "Pin 6 (VS)" in report
     assert "3V3" in report
     assert "C19" in report
-    assert "1.8 mm" in report
-    assert "Dedicated Local Bypass" in report
+    assert "1.80 mm" in report
+    assert "L1 (Same as IC L1)" in report
 
-    # Verify Layout Swap detected (C19 placed local on PCB, but C20 drawn adjacent in schematic)
-    assert "Layout Swap" in report
-    assert "C20" in report
-    assert "14.1 mm" in report or "14.1mm" in report
+    # Verify schematic-closest cap C20 is factually reported alongside its actual PCB distance
+    assert "C20 (14.14 mm on PCB)" in report
 
 
 def test_pcb_not_open_warning():
@@ -453,6 +449,6 @@ def test_pcb_not_open_warning():
     assert graph.pcb_open is False
 
     report = generate_schematic_report(graph, PartsManager())
-    assert "Physical PCB Layout Not Captured" in report
-    assert "Open both the Schematic and PCB tabs in EasyEDA Pro" in report
+    assert "**PCB Geometry Captured:** `No`" in report
+    assert "PCB layout geometry not present in payload" in report
 

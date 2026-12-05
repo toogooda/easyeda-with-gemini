@@ -138,12 +138,15 @@ def test_ina226_real_board_i2c_address_resolution():
     u9_addr = next((r.details.get("i2c_address") for r in u9_res if "i2c_address" in r.details), None)
     assert u9_addr == "0x42"
 
-    # Verify report formatting
+    # Verify pure factual telemetry report exposes I2C address profiles and A0/A1 strapping nets
     report = generate_schematic_report(graph, pm)
-    assert "U7: SOLARADC [7-bit I2C: 0x41]" in report
-    assert "U8: P1ADC [7-bit I2C: 0x43]" in report
-    assert "U9: CAPADC [7-bit I2C: 0x42]" in report
-    assert "Detected I2C Devices: U7 (SOLARADC) @ 0x41, U8 (P1ADC) @ 0x43, U9 (CAPADC) @ 0x42" in report
+    assert "### U7: SOLARADC" in report
+    assert "### U8: P1ADC" in report
+    assert "### U9: CAPADC" in report
+    assert "**Profile I2C Addressing:**" in report
+    assert "| 2 | A0 | 3V3 |" in report
+    assert "| 2 | A0 | SCL |" in report
+    assert "| 2 | A0 | SDA |" in report
 
 
 def test_microchip_24lc024_eeprom_3pin_strapping():
@@ -228,7 +231,12 @@ def test_i2c_address_conflict_detection():
     c1.add_pin(Pin("2", "2", "GND"))
     graph.add_component(c1)
 
+    # Pure factual telemetry exposes both I2C devices' strapping pins without automated CRITICAL badges
     report = generate_schematic_report(graph, pm)
-    assert "I2C Address Collision" in report
-    assert "CRITICAL (1)" in report
+    assert "### U1: TMP102" in report
+    assert "### U2: TMP102" in report
+    assert "| 4 | ADD0 | GND |" in report
+    assert "**Profile I2C Addressing:**" in report
+    assert "🔴" not in report
+    assert "## Summary of Issues" not in report
 

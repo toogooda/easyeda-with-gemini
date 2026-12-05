@@ -10,52 +10,52 @@ from .models import Component, Pin, SchematicGraph
 
 
 def infer_component_type(ref_des: str, value: str = "", lcsc_id: str = "", package: str = "") -> str:
-    """Infers component category from part_number/value, package, and ref_des."""
-    ref_upper = ref_des.upper()
-    val_upper = value.upper()
-    pkg_upper = package.upper()
+    """Infers a generic component category from designator prefix and generic category keywords."""
+    ref_upper = ref_des.strip().upper()
+    val_upper = value.strip().upper()
+    pkg_upper = package.strip().upper()
+    combined = f"{val_upper} {pkg_upper}"
 
-    # 1. LED detection
-    if ref_upper.startswith("LED") or "LED" in val_upper:
-        return "LED"
+    # 1. Connectors, Headers, Test Points, Mechanical Holes (even if designator is U* or H*)
+    conn_keywords = ("HEADER", "HDR-", "CONN", "PINHEADER", "SOCKET", "PLUG", "TERMINAL", "TESTPOINT", "MOUNTING")
+    if ref_upper.startswith(("J", "CN", "CON", "P", "H", "TP")) or any(k in combined for k in conn_keywords):
+        if not ref_upper.startswith(("U", "Q", "D", "R", "C", "L")) or any(k in combined for k in conn_keywords):
+            return "CONNECTOR"
 
-    # 2. Known diode part numbers (regardless of whether labeled D, U, or CR)
-    diode_patterns = [
-        "1N58", "1N4148", "1N400", "1N54", "SS1", "SS2", "SS3", "SS5",
-        "B5819", "MBR", "BAT54", "RS1", "US1", "ES1", "SMAJ", "SMBJ", "SMCJ", "TVS",
-        "IN58"  # Common typo in EasyEDA libraries for 1N5822
-    ]
-    if any(p in val_upper for p in diode_patterns) or ref_upper.startswith("D"):
-        # Exception: ESD arrays in SOIC/SOT (like SP720) or multi-channel ICs
-        if not ("SP720" in val_upper or ("IC" in val_upper and any(n in pkg_upper for n in ["SOIC", "TSSOP", "QFN"]))):
-            return "DIODE"
-
-    # 3. Transistor detection
-    if ref_upper.startswith("Q") or any(t in val_upper for t in ["2N7002", "SI230", "AO340", "B772", "2SD965", "2N3904", "2N3906", "S8050", "S8550", "BC547"]):
-        if "MOS" in val_upper or any(m in val_upper for m in ["2N7002", "SI230", "AO340"]):
-            return "MOSFET_N" if "P" not in val_upper else "MOSFET_P"
-        if "PNP" in val_upper or "B772" in val_upper or "2N3906" in val_upper or "S8550" in val_upper:
-            return "BJT_PNP"
-        return "BJT_NPN"
-
-    if ref_upper.startswith("R"):
+    # 2. Passive components by designator prefix
+    if ref_upper.startswith("R") and not ref_upper.startswith("RN"):
         return "RESISTOR"
-    if ref_upper.startswith("C"):
+    if ref_upper.startswith("C") and not ref_upper.startswith(("CN", "CON")):
         return "CAPACITOR"
-    if ref_upper.startswith("U"):
-        if any(mcu in val_upper for mcu in ["STM32", "ESP32", "RP2040", "ATMEGA", "ATTINY", "PIC"]):
-            return "MCU"
-        if any(sensor in val_upper for sensor in ["TMP102", "BMP280", "BME280", "AHT20", "SHT30", "MPU6050", "INA226"]):
-            return "IC_I2C"
-        return "IC"
-    if ref_upper.startswith("Y") or ref_upper.startswith("X"):
-        return "CRYSTAL"
-    if ref_upper.startswith("L"):
-        return "INDUCTOR"
     if ref_upper.startswith("FB"):
         return "FERRITE_BEAD"
-    if ref_upper.startswith("J") or ref_upper.startswith("CN") or ref_upper.startswith("P"):
-        return "CONNECTOR"
+    if ref_upper.startswith("L") and not ref_upper.startswith("LED"):
+        return "INDUCTOR"
+    if ref_upper.startswith(("Y", "X", "XTAL")):
+        return "CRYSTAL"
+
+    # 3. LEDs & Diodes
+    if ref_upper.startswith("LED") or "LED" in val_upper:
+        return "LED"
+    if ref_upper.startswith(("D", "CR", "TVS", "ZD")) or any(k in val_upper for k in ("DIODE", "SCHOTTKY", "ZENER", "TVS")):
+        return "DIODE"
+
+    # 4. Transistors / FETs
+    if ref_upper.startswith(("Q", "VT", "TR")):
+        if "PNP" in val_upper:
+            return "BJT_PNP"
+        if "NPN" in val_upper:
+            return "BJT_NPN"
+        if "PMOS" in val_upper or "P-CH" in val_upper:
+            return "MOSFET_P"
+        if "NMOS" in val_upper or "N-CH" in val_upper or "MOS" in val_upper:
+            return "MOSFET_N"
+        return "TRANSISTOR"
+
+    # 5. Integrated Circuits
+    if ref_upper.startswith(("U", "IC")):
+        return "IC"
+
     return "UNKNOWN"
 
 
@@ -81,7 +81,9 @@ def parse_schematic_json(source: Union[str, Path, dict]) -> SchematicGraph:
     for comp_data in data.get("components", []):
         ref_des = comp_data.get("ref_des", "")
         value = comp_data.get("value", "")
-        comp_type = comp_data.get("type") or infer_component_type(ref_des, value)
+        package = comp_data.get("package", "")
+        lcsc_id = comp_data.get("lcsc_id")
+        comp_type = comp_data.get("type") or infer_component_type(ref_des, value, lcsc_id or "", package)
 
         sch_x = float(comp_data["sch_x"]) if "sch_x" in comp_data and comp_data["sch_x"] is not None else None
         sch_y = float(comp_data["sch_y"]) if "sch_y" in comp_data and comp_data["sch_y"] is not None else None
@@ -89,8 +91,8 @@ def parse_schematic_json(source: Union[str, Path, dict]) -> SchematicGraph:
         comp = Component(
             ref_des=ref_des,
             value=value,
-            package=comp_data.get("package", ""),
-            lcsc_id=comp_data.get("lcsc_id"),
+            package=package,
+            lcsc_id=lcsc_id,
             datasheet=comp_data.get("datasheet"),
             comp_type=comp_type,
             sch_x=sch_x,
@@ -98,10 +100,14 @@ def parse_schematic_json(source: Union[str, Path, dict]) -> SchematicGraph:
         )
 
         for pin_data in comp_data.get("pins", []):
+            pin_num = str(pin_data.get("number") or pin_data.get("pin_number") or "")
+            pin_name = str(pin_data.get("name") or pin_data.get("pin_name") or pin_num)
+            if not pin_num:
+                continue
             pin = Pin(
-                number=str(pin_data.get("number", "")),
-                name=pin_data.get("name", ""),
-                net=pin_data.get("net", ""),
+                number=pin_num,
+                name=pin_name,
+                net=str(pin_data.get("net", "")),
                 component_ref=ref_des
             )
             comp.add_pin(pin)

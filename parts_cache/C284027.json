@@ -1,0 +1,13 @@
+{
+  "lcsc_id": "C284027",
+  "part_number": "SMBJ6.0A",
+  "part_type": "DIODE",
+  "package": "SMB (DO-214AA)",
+  "pin_map": {
+    "1": "K",
+    "2": "A"
+  },
+  "ground_pins": ["2"],
+  "voltage_limits": {"vin_max": 6.0},
+  "notes": ["600W Unidirectional TVS Diode in DO-214AA (SMB) package, Pin 1 = Cathode (band), Pin 2 = Anode, 6.0V Vrwm, 6.67V-7.37V Vbr, 10.3V Vc max, -0.7V forward clamp"]
+}

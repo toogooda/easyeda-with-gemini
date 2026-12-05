@@ -81,10 +81,12 @@ def _build_graph_from_payload(raw_text: str) -> SchematicGraph:
             graph.sch_open = bool(data.get("sch_open", False))
             graph.pcb_open = bool(data.get("pcb_open", False))
             if "pcb_components" in data and isinstance(data["pcb_components"], list):
+                from .parser import infer_component_type
                 for p_comp in data["pcb_components"]:
                     if isinstance(p_comp, dict) and "ref_des" in p_comp:
+                        ref_des = str(p_comp["ref_des"])
                         pcb_c = PcbComponent(
-                            ref_des=str(p_comp["ref_des"]),
+                            ref_des=ref_des,
                             x=float(p_comp.get("x", 0.0)),
                             y=float(p_comp.get("y", 0.0)),
                             layer=int(p_comp.get("layer", 1)),
@@ -100,6 +102,28 @@ def _build_graph_from_payload(raw_text: str) -> SchematicGraph:
                                 )
                                 pcb_c.pads[p_pad.pad_number] = p_pad
                         graph.pcb_components[pcb_c.ref_des] = pcb_c
+
+                        p_val = str(p_comp.get("value", "") or "")
+                        p_pkg = str(p_comp.get("package", "") or "")
+                        p_lcsc = str(p_comp.get("lcsc_id", "") or "")
+                        if ref_des not in graph.components:
+                            comp = Component(
+                                ref_des=ref_des,
+                                value=p_val,
+                                package=p_pkg,
+                                lcsc_id=p_lcsc or None,
+                                comp_type=infer_component_type(ref_des, p_val, p_lcsc, p_pkg),
+                            )
+                            graph.add_component(comp)
+                        else:
+                            comp = graph.components[ref_des]
+                            if not comp.value and p_val:
+                                comp.value = p_val
+                            if not comp.package and p_pkg:
+                                comp.package = p_pkg
+                            if not comp.lcsc_id and p_lcsc:
+                                comp.lcsc_id = p_lcsc
+                            comp.comp_type = infer_component_type(comp.ref_des, comp.value, comp.lcsc_id or "", comp.package)
 
             # Enrich component pins and nets from PCB pads when schematic pins/nets are missing
             pm = PartsManager()
@@ -176,7 +200,7 @@ def reevaluate_live_report(pm: Optional[PartsManager] = None) -> Optional[str]:
 
 
 
-def _wait_for_in_process_pull(timeout: float = 4.0) -> bool:
+def _wait_for_in_process_pull(timeout: float = 8.0) -> bool:
     """Flags a pull request for the polling EasyEDA Pro extension and waits for /review."""
     global _PULL_REQUESTED
     with _PULL_LOCK:
@@ -184,16 +208,17 @@ def _wait_for_in_process_pull(timeout: float = 4.0) -> bool:
         _PULL_REQUESTED = True
     completed = _PULL_COMPLETED_EVENT.wait(timeout=timeout)
     with _PULL_LOCK:
-        _PULL_REQUESTED = False
+        if completed or _LAST_LIVE_GRAPH is not None:
+            _PULL_REQUESTED = False
     return completed
 
 
 def ensure_live_receiver_daemon(port: int = 8765) -> bool:
-    """Ensures the EasyEDA live receiver is listening on port 8765. If not, spawns it as a background daemon."""
+    """Ensures the EasyEDA live receiver is listening on port 8765. If not, spawns it as a background daemon and waits until ready."""
     import socket
     import subprocess
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.settimeout(0.5)
+        s.settimeout(0.3)
         if s.connect_ex(('127.0.0.1', port)) == 0:
             return True
 
@@ -202,37 +227,109 @@ def ensure_live_receiver_daemon(port: int = 8765) -> bool:
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     try:
         subprocess.Popen(cmd, cwd=str(root), creationflags=creationflags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(1.0)
+        for _ in range(40):
+            time.sleep(0.15)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(0.2)
+                if s.connect_ex(('127.0.0.1', port)) == 0:
+                    return True
     except Exception:
         pass
-    return True
+    return False
 
 
-def request_live_pull(timeout: float = 5.0, port: int = 8765) -> Optional[str]:
+def request_live_pull(timeout: float = 12.0, port: int = 8765) -> Optional[str]:
     """
     Initiates an on-demand schematic pull from EasyEDA Pro.
-    Works both in-process (when this process owns the live receiver) and cross-process (via /trigger_pull).
+    Works both in-process (binding directly if port is free) and cross-process (via /trigger_pull).
     """
     global _LAST_LIVE_REPORT
+    import socket
     target_port = _ACTIVE_SERVER_PORT if _ACTIVE_SERVER_PORT is not None else port
-    ensure_live_receiver_daemon(port=target_port)
+
+    if _ACTIVE_SERVER_PORT != target_port:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.2)
+            port_in_use = (s.connect_ex(("127.0.0.1", target_port)) == 0)
+        if not port_in_use:
+            try:
+                start_live_receiver(port=target_port)
+            except Exception:
+                pass
+
     if _ACTIVE_SERVER_PORT == target_port:
         _wait_for_in_process_pull(timeout=timeout)
         return _LAST_LIVE_REPORT
 
+    ensure_live_receiver_daemon(port=target_port)
     # Cross-process: ask the running live receiver daemon on `target_port` to trigger a pull
-    try:
-        url = f"http://127.0.0.1:{target_port}/trigger_pull?timeout={timeout}"
-        req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout + 2.0) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                if data.get("report"):
-                    _LAST_LIVE_REPORT = data["report"]
-                    return _LAST_LIVE_REPORT
-    except Exception:
-        pass
+    for attempt in range(2):
+        try:
+            url = f"http://127.0.0.1:{target_port}/trigger_pull?timeout={timeout}"
+            req = urllib.request.Request(url, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout + 3.0) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    if data.get("report"):
+                        _LAST_LIVE_REPORT = data["report"]
+                        return _LAST_LIVE_REPORT
+        except Exception:
+            time.sleep(0.3)
     return None
+
+
+def _merge_with_previous_payload(new_raw: str) -> str:
+    """Preserves PCB components or Schematic coordinates across tab switches in EasyEDA Pro."""
+    try:
+        new_data = json.loads(new_raw)
+        if not isinstance(new_data, dict):
+            return new_raw
+        prev_file = _CACHE_PAYLOAD_FILE if _CACHE_PAYLOAD_FILE.exists() else (_STALE_PAYLOAD_FILE if _STALE_PAYLOAD_FILE.exists() else None)
+        if prev_file is None:
+            return new_raw
+        prev_data = json.loads(prev_file.read_text(encoding="utf-8"))
+        if not isinstance(prev_data, dict):
+            return new_raw
+
+        # If PCB tab is not currently focused, retain previously captured pcb_components
+        if (not new_data.get("pcb_open") or not new_data.get("pcb_components")) and prev_data.get("pcb_components"):
+            new_data["pcb_open"] = True
+            new_data["pcb_components"] = prev_data["pcb_components"]
+
+        # Always preserve previously captured schematic coordinates and pin names if missing on a component
+        prev_bom = prev_data.get("bom_data", {}) if isinstance(prev_data.get("bom_data"), dict) else {}
+        prev_comps = {
+            c["ref_des"]: c
+            for c in prev_data.get("components", [])
+            if isinstance(c, dict) and "ref_des" in c
+        }
+        if prev_bom or prev_comps:
+            new_data["sch_open"] = new_data.get("sch_open") or prev_data.get("sch_open", True)
+            cur_bom = new_data.setdefault("bom_data", {})
+            for ref, meta in prev_bom.items():
+                if ref not in cur_bom:
+                    cur_bom[ref] = meta
+                else:
+                    if not cur_bom[ref].get("sch_x") and meta.get("sch_x"):
+                        cur_bom[ref]["sch_x"] = meta["sch_x"]
+                        cur_bom[ref]["sch_y"] = meta.get("sch_y", 0)
+                    if not cur_bom[ref].get("pins") and meta.get("pins"):
+                        cur_bom[ref]["pins"] = meta["pins"]
+
+            if isinstance(new_data.get("components"), list):
+                for comp in new_data["components"]:
+                    if not isinstance(comp, dict) or "ref_des" not in comp:
+                        continue
+                    ref = comp["ref_des"]
+                    p_c = prev_comps.get(ref) or prev_bom.get(ref) or {}
+                    if not comp.get("sch_x") and p_c.get("sch_x"):
+                        comp["sch_x"] = p_c["sch_x"]
+                        comp["sch_y"] = p_c.get("sch_y", 0)
+                    if not comp.get("pins") and p_c.get("pins"):
+                        comp["pins"] = p_c["pins"]
+        return json.dumps(new_data)
+    except Exception:
+        return new_raw
 
 
 class EasyEDALiveHandler(BaseHTTPRequestHandler):
@@ -268,7 +365,6 @@ class EasyEDALiveHandler(BaseHTTPRequestHandler):
             _LAST_POLL_TIME = time.time()
             with _PULL_LOCK:
                 should_pull = _PULL_REQUESTED
-                _PULL_REQUESTED = False
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Access-Control-Allow-Origin", "*")
@@ -276,7 +372,7 @@ class EasyEDALiveHandler(BaseHTTPRequestHandler):
             cmd = "pull_schematic" if should_pull else "idle"
             self.wfile.write(json.dumps({"command": cmd}).encode("utf-8"))
         elif self.path.startswith("/trigger_pull"):
-            wait_sec = 5.0
+            wait_sec = 8.0
             if "timeout=" in self.path:
                 try:
                     m = re.search(r"timeout=([0-9.]+)", self.path)
@@ -300,23 +396,32 @@ class EasyEDALiveHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
-        global _LAST_LIVE_GRAPH, _LAST_LIVE_REPORT
+        global _LAST_LIVE_GRAPH, _LAST_LIVE_REPORT, _PULL_REQUESTED
         if self.path.startswith("/review"):
             post_data = self._read_body()
             try:
-                try:
-                    _CACHE_PAYLOAD_FILE.parent.mkdir(parents=True, exist_ok=True)
-                    _CACHE_PAYLOAD_FILE.write_text(post_data, encoding="utf-8")
-                except Exception:
-                    pass
                 stripped = post_data.strip()
                 if not stripped:
                     raise ValueError("Received empty schematic payload from client")
-                graph = _build_graph_from_payload(stripped)
-                _LAST_LIVE_GRAPH = graph
-                pm = PartsManager()
-                report = reevaluate_live_report(pm)
-                _PULL_COMPLETED_EVENT.set()
+                merged_payload = _merge_with_previous_payload(stripped)
+                graph = _build_graph_from_payload(merged_payload)
+                has_full_data = bool(graph.nets or graph.pcb_components or '"bridge_diag"' in stripped)
+                if has_full_data or _LAST_LIVE_GRAPH is None:
+                    try:
+                        _CACHE_PAYLOAD_FILE.parent.mkdir(parents=True, exist_ok=True)
+                        _CACHE_PAYLOAD_FILE.write_text(merged_payload, encoding="utf-8")
+                    except Exception:
+                        pass
+                    _LAST_LIVE_GRAPH = graph
+                    pm = PartsManager()
+                    report = reevaluate_live_report(pm)
+                else:
+                    report = _LAST_LIVE_REPORT
+
+                if has_full_data:
+                    with _PULL_LOCK:
+                        _PULL_REQUESTED = False
+                    _PULL_COMPLETED_EVENT.set()
 
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -353,8 +458,9 @@ class EasyEDALiveHandler(BaseHTTPRequestHandler):
 
 def start_live_receiver(port: int = 8765) -> HTTPServer:
     """Starts the background threaded HTTP receiver for EasyEDA Pro live extensions."""
-    global _ACTIVE_SERVER_PORT
+    global _ACTIVE_SERVER_PORT, _PULL_REQUESTED
     archive_stale_payload()
+    _PULL_REQUESTED = True
     server = ThreadingHTTPServer(("127.0.0.1", port), EasyEDALiveHandler)
     _ACTIVE_SERVER_PORT = port
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -372,10 +478,15 @@ def audit_schematic(schematic_path: Optional[str] = None, bom_path: Optional[str
     If schematic_path is omitted or 'live', initiates an on-demand live pull from EasyEDA Pro.
     """
     global _LAST_LIVE_REPORT
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     pm = PartsManager()
 
     if not schematic_path or schematic_path.lower() == "live":
-        pulled_report = request_live_pull(timeout=5.0)
+        pulled_report = request_live_pull(timeout=12.0)
         if pulled_report:
             return pulled_report
         report = reevaluate_live_report(pm)

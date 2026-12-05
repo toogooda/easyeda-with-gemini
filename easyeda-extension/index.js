@@ -28,76 +28,418 @@ var edaEsbuildExportName = (() => {
   const TIMER_ID = "antigravity_mcp_poll_timer";
   let isPolling = false;
 
-  async function extractComponentMetadata() {
-    const bomMeta = {};
-    let schOpen = false;
-    if (typeof eda !== "undefined" && eda.sch_PrimitiveComponent && typeof eda.sch_PrimitiveComponent.getAll === "function") {
+  function extractCompProps(c) {
+    const des = typeof c.getState_Designator === "function" ? c.getState_Designator() : (c.designator || "");
+    const nameStr = typeof c.getState_Name === "function" ? c.getState_Name() : (c.name || "");
+    const mfgId = typeof c.getState_ManufacturerId === "function" ? c.getState_ManufacturerId() : (c.manufacturerId || "");
+    const lcsc = typeof c.getState_SupplierId === "function" ? c.getState_SupplierId() : (c.supplierId || c.supplierPart || c.lcscPart || "");
+    let other = {};
+    if (typeof c.getState_OtherProperty === "function") {
       try {
-        const comps = await eda.sch_PrimitiveComponent.getAll(undefined, true);
-        if (Array.isArray(comps) && comps.length > 0) {
-          schOpen = true;
-          for (const c of comps) {
-            const des = typeof c.getState_Designator === "function" ? c.getState_Designator() : (c.designator || "");
-            if (!des) continue;
-            const val = typeof c.getState_Value === "function" ? c.getState_Value() : (c.value || c.comment || "");
-            const pkg = typeof c.getState_Package === "function" ? c.getState_Package() : (c.package || c.footprint || "");
-            const lcsc = typeof c.getState_SupplierId === "function" ? c.getState_SupplierId() : (c.supplierId || c.supplierPart || c.lcscPart || "");
-            const sheet = typeof c.getState_Datasheet === "function" ? c.getState_Datasheet() : (c.datasheet || "");
-            const x = typeof c.getState_X === "function" ? c.getState_X() : 0;
-            const y = typeof c.getState_Y === "function" ? c.getState_Y() : 0;
-            const schPins = [];
-            if (typeof c.getAllPins === "function") {
-              try {
-                const pins = await c.getAllPins();
-                if (Array.isArray(pins)) {
-                  for (const p of pins) {
-                    const pinNum = typeof p.getState_PinNumber === "function" ? p.getState_PinNumber() : (p.number || "");
-                    const pinName = typeof p.getState_Name === "function" ? p.getState_Name() : (p.name || "");
-                    const pinNet = typeof p.getState_Net === "function" ? p.getState_Net() : (p.net || "");
-                    schPins.push({
-                      pin_number: String(pinNum),
-                      pin_name: String(pinName || pinNum),
-                      net: String(pinNet || "")
-                    });
-                  }
-                }
-              } catch (pinErr) {}
-            }
+        other = c.getState_OtherProperty() || {};
+      } catch (e) {}
+    } else if (c.otherProperty && typeof c.otherProperty === "object") {
+      other = c.otherProperty;
+    }
 
-            bomMeta[des] = {
-              ref_des: des,
-              value: String(val || ""),
-              footprint: typeof pkg === "string" ? pkg : "",
-              lcsc_id: String(lcsc || ""),
-              datasheet: String(sheet || ""),
-              sch_x: x,
-              sch_y: y,
-              pins: schPins
-            };
+    const propVal = other.Value || other.value || other.Capacitance || other.Resistance || other.Inductance || other.Comment || other.comment || "";
+    const propMpn = other["Manufacturer Part"] || other.MPN || other.mpn || other["Part Number"] || "";
+    const rawVal = typeof c.getState_Value === "function" ? c.getState_Value() : (c.value || c.comment || "");
+
+    const effectiveMpn = String(mfgId || propMpn || "").trim();
+    const effectiveName = String(rawVal || propVal || nameStr || effectiveMpn || "").trim();
+    let valueStr = effectiveName;
+    if (effectiveMpn && effectiveName && effectiveName !== effectiveMpn && !effectiveName.includes(effectiveMpn)) {
+      valueStr = `${effectiveName} (${effectiveMpn})`;
+    } else if (!valueStr && effectiveMpn) {
+      valueStr = effectiveMpn;
+    }
+
+    let pkgRaw = "";
+    if (typeof c.getState_Footprint === "function") {
+      try { pkgRaw = c.getState_Footprint(); } catch (e) {}
+    }
+    if (!pkgRaw && typeof c.getState_Package === "function") {
+      try { pkgRaw = c.getState_Package(); } catch (e) {}
+    }
+    if (!pkgRaw) {
+      pkgRaw = c.package || c.footprint || "";
+    }
+    let pkgStr = "";
+    if (typeof pkgRaw === "string") {
+      pkgStr = pkgRaw;
+    } else if (pkgRaw && typeof pkgRaw === "object") {
+      pkgStr = pkgRaw.name || pkgRaw.title || pkgRaw.footprintName || pkgRaw.displayName || "";
+    }
+    if (!pkgStr) {
+      pkgStr = String(other.Footprint || other.footprint || other.Package || other.package || "");
+    }
+
+    let sheetStr = "";
+    if (typeof c.getState_Datasheet === "function") {
+      try { sheetStr = c.getState_Datasheet(); } catch (e) {}
+    }
+    if (!sheetStr) {
+      sheetStr = c.datasheet || other.Datasheet || other.datasheet || other["Data Sheet"] || "";
+    }
+
+    return {
+      des: String(des || "").trim(),
+      value: String(valueStr || "").trim(),
+      mpn: effectiveMpn,
+      footprint: String(pkgStr || "").trim(),
+      lcsc_id: String(lcsc || other["Supplier Part"] || other.LCSC || "").trim(),
+      datasheet: String(sheetStr || "").trim()
+    };
+  }
+
+  let cachedPcbComponents = [];
+  let cachedBomMeta = {};
+
+  async function extractWireNetMap() {
+    const wirePointNets = {};
+    if (typeof eda !== "undefined" && eda.sch_PrimitiveWire && typeof eda.sch_PrimitiveWire.getAll === "function") {
+      try {
+        let wires = [];
+        try {
+          const allWires = await eda.sch_PrimitiveWire.getAll(undefined, true);
+          if (Array.isArray(allWires) && allWires.length > 0) wires = allWires;
+        } catch (ew1) {}
+        try {
+          const activeWires = await eda.sch_PrimitiveWire.getAll();
+          if (Array.isArray(activeWires) && activeWires.length > wires.length) wires = activeWires;
+        } catch (ew2) {}
+
+        for (const w of wires) {
+          const netName = typeof w.getState_Net === "function" ? w.getState_Net() : (w.net || "");
+          if (!netName) continue;
+          const line = typeof w.getState_Line === "function" ? w.getState_Line() : (w.line || []);
+          if (Array.isArray(line)) {
+            if (Array.isArray(line[0])) {
+              for (const pt of line) {
+                if (Array.isArray(pt) && pt.length >= 2) {
+                  wirePointNets[`${Math.round(Number(pt[0]))},${Math.round(Number(pt[1]))}`] = String(netName);
+                }
+              }
+            } else {
+              for (let i = 0; i + 1 < line.length; i += 2) {
+                wirePointNets[`${Math.round(Number(line[i]))},${Math.round(Number(line[i + 1]))}`] = String(netName);
+              }
+            }
           }
         }
       } catch (e) {}
     }
+    return wirePointNets;
+  }
+
+  async function extractComponentMetadata(diag) {
+    const bomMeta = {};
+    let schOpen = false;
+    if (typeof eda !== "undefined" && eda.sch_PrimitiveComponent && typeof eda.sch_PrimitiveComponent.getAll === "function") {
+      try {
+        const compLists = [];
+        try {
+          const allPageComps = await eda.sch_PrimitiveComponent.getAll(undefined, true);
+          if (Array.isArray(allPageComps) && allPageComps.length > 0) {
+            compLists.push(allPageComps);
+          }
+        } catch (eAll) {
+          if (diag) diag.sch_getAll_all_err = String(eAll && eAll.message ? eAll.message : eAll);
+        }
+        try {
+          const activeComps = await eda.sch_PrimitiveComponent.getAll();
+          if (Array.isArray(activeComps) && activeComps.length > 0) {
+            compLists.push(activeComps);
+          }
+        } catch (eActive) {
+          if (diag) diag.sch_getAll_active_err = String(eActive && eActive.message ? eActive.message : eActive);
+        }
+
+        if (compLists.length === 0 && eda.dmt_Schematic && eda.dmt_EditorControl && typeof eda.dmt_EditorControl.openDocument === "function") {
+          try {
+            let schUuid = null;
+            if (typeof eda.dmt_Schematic.getAllSchematicPagesInfo === "function") {
+              const pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+              if (Array.isArray(pages) && pages.length > 0) {
+                schUuid = pages[0].uuid || pages[0].pageUuid || pages[0];
+              }
+            }
+            if (!schUuid && typeof eda.dmt_Schematic.getAllSchematicPagesUuid === "function") {
+              const uuids = await eda.dmt_Schematic.getAllSchematicPagesUuid();
+              if (Array.isArray(uuids) && uuids.length > 0) {
+                schUuid = uuids[0];
+              }
+            }
+            if (schUuid) {
+              const tabId = await eda.dmt_EditorControl.openDocument(schUuid);
+              if (tabId && typeof eda.dmt_EditorControl.activateDocument === "function") {
+                try { await eda.dmt_EditorControl.activateDocument(tabId); } catch (eActSch) {}
+              }
+              for (let attempt = 0; attempt < 5; attempt++) {
+                await new Promise((r) => setTimeout(r, 250));
+                try {
+                  const retryComps = await eda.sch_PrimitiveComponent.getAll(undefined, true);
+                  if (Array.isArray(retryComps) && retryComps.length > 0) {
+                    compLists.push(retryComps);
+                    break;
+                  }
+                } catch (eRetrySch1) {}
+                try {
+                  const retryActive = await eda.sch_PrimitiveComponent.getAll();
+                  if (Array.isArray(retryActive) && retryActive.length > 0) {
+                    compLists.push(retryActive);
+                    break;
+                  }
+                } catch (eRetrySch2) {}
+              }
+            }
+          } catch (schSwitchErr) {
+            if (diag) diag.sch_switch_err = String(schSwitchErr && schSwitchErr.message ? schSwitchErr.message : schSwitchErr);
+          }
+        }
+
+        const wirePointNets = await extractWireNetMap();
+        for (const comps of compLists) {
+          schOpen = true;
+          for (const c of comps) {
+            const props = extractCompProps(c);
+            if (!props.des) continue;
+            const x = typeof c.getState_X === "function" ? c.getState_X() : 0;
+            const y = typeof c.getState_Y === "function" ? c.getState_Y() : 0;
+            const schPins = [];
+            let pins = null;
+            if (typeof c.getAllPins === "function") {
+              try {
+                pins = await c.getAllPins();
+              } catch (pinErr1) {}
+            }
+            if ((!Array.isArray(pins) || pins.length === 0) && typeof eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId === "function" && typeof c.getState_PrimitiveId === "function") {
+              try {
+                const primId = c.getState_PrimitiveId();
+                if (primId) {
+                  pins = await eda.sch_PrimitiveComponent.getAllPinsByPrimitiveId(primId);
+                }
+              } catch (pinErr2) {}
+            }
+            if (Array.isArray(pins)) {
+              for (const p of pins) {
+                const pinNum = typeof p.getState_PinNumber === "function" ? p.getState_PinNumber() : (p.pinNumber || p.number || "");
+                const pinName = typeof p.getState_PinName === "function" ? p.getState_PinName() : (typeof p.getState_Name === "function" ? p.getState_Name() : (p.pinName || p.name || ""));
+                let pinNet = typeof p.getState_Net === "function" ? p.getState_Net() : (p.net || "");
+                if (!pinNet) {
+                  const px = typeof p.getState_X === "function" ? p.getState_X() : (p.x !== undefined ? p.x : null);
+                  const py = typeof p.getState_Y === "function" ? p.getState_Y() : (p.y !== undefined ? p.y : null);
+                  if (px !== null && py !== null) {
+                    const key = `${Math.round(Number(px))},${Math.round(Number(py))}`;
+                    if (wirePointNets[key]) {
+                      pinNet = wirePointNets[key];
+                    }
+                  }
+                }
+                schPins.push({
+                  pin_number: String(pinNum),
+                  pin_name: String(pinName || pinNum),
+                  net: String(pinNet || "")
+                });
+              }
+            }
+
+            const existing = bomMeta[props.des];
+            if (!existing) {
+              bomMeta[props.des] = {
+                ref_des: props.des,
+                value: props.value,
+                mpn: props.mpn,
+                footprint: props.footprint,
+                lcsc_id: props.lcsc_id,
+                datasheet: props.datasheet,
+                sch_x: x,
+                sch_y: y,
+                pins: schPins
+              };
+            } else {
+              if (!existing.value && props.value) existing.value = props.value;
+              if (!existing.mpn && props.mpn) existing.mpn = props.mpn;
+              if (!existing.footprint && props.footprint) existing.footprint = props.footprint;
+              if (!existing.lcsc_id && props.lcsc_id) existing.lcsc_id = props.lcsc_id;
+              if (!existing.datasheet && props.datasheet) existing.datasheet = props.datasheet;
+              if ((!existing.pins || existing.pins.length === 0) && schPins.length > 0) {
+                existing.pins = schPins;
+              }
+            }
+          }
+        }
+        let totalPinsFound = 0;
+        for (const k of Object.keys(bomMeta)) {
+          if (bomMeta[k].pins && bomMeta[k].pins.length > 0) {
+            totalPinsFound += bomMeta[k].pins.length;
+          } else if (cachedBomMeta[k] && cachedBomMeta[k].pins && cachedBomMeta[k].pins.length > 0) {
+            bomMeta[k].pins = cachedBomMeta[k].pins;
+            if (!bomMeta[k].sch_x && cachedBomMeta[k].sch_x) {
+              bomMeta[k].sch_x = cachedBomMeta[k].sch_x;
+              bomMeta[k].sch_y = cachedBomMeta[k].sch_y;
+            }
+            totalPinsFound += bomMeta[k].pins.length;
+          }
+        }
+
+        if (totalPinsFound === 0 && eda.dmt_Schematic && eda.dmt_EditorControl && typeof eda.dmt_EditorControl.openDocument === "function") {
+          try {
+            let schUuid = null;
+            if (typeof eda.dmt_Schematic.getAllSchematicPagesInfo === "function") {
+              const pages = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+              if (Array.isArray(pages) && pages.length > 0) {
+                schUuid = pages[0].uuid || pages[0].pageUuid || pages[0];
+              }
+            }
+            if (schUuid) {
+              const tabId = await eda.dmt_EditorControl.openDocument(schUuid);
+              if (tabId && typeof eda.dmt_EditorControl.activateDocument === "function") {
+                try { await eda.dmt_EditorControl.activateDocument(tabId); } catch (eActSch2) {}
+              }
+              await new Promise((r) => setTimeout(r, 350));
+              const activeComps2 = await eda.sch_PrimitiveComponent.getAll();
+              if (Array.isArray(activeComps2) && activeComps2.length > 0) {
+                for (const c of activeComps2) {
+                  const props = extractCompProps(c);
+                  if (!props.des || !bomMeta[props.des]) continue;
+                  bomMeta[props.des].sch_x = typeof c.getState_X === "function" ? c.getState_X() : bomMeta[props.des].sch_x;
+                  bomMeta[props.des].sch_y = typeof c.getState_Y === "function" ? c.getState_Y() : bomMeta[props.des].sch_y;
+                  if (typeof c.getAllPins === "function") {
+                    try {
+                      const pins2 = await c.getAllPins();
+                      if (Array.isArray(pins2) && pins2.length > 0) {
+                        bomMeta[props.des].pins = pins2.map((p) => {
+                          const pNum = typeof p.getState_PinNumber === "function" ? p.getState_PinNumber() : (p.pinNumber || p.number || "");
+                          const pName = typeof p.getState_PinName === "function" ? p.getState_PinName() : (typeof p.getState_Name === "function" ? p.getState_Name() : (p.pinName || p.name || ""));
+                          const pNet = typeof p.getState_Net === "function" ? p.getState_Net() : (p.net || "");
+                          return {
+                            pin_number: String(pNum),
+                            pin_name: String(pName || pNum),
+                            net: String(pNet || "")
+                          };
+                        });
+                      }
+                    } catch (ePin2) {}
+                  }
+                }
+              }
+            }
+          } catch (eSchPins) {}
+        }
+      } catch (e) {
+        if (diag) diag.sch_outer_err = String(e && e.message ? e.message : e);
+      }
+    }
+    if (Object.keys(bomMeta).length > 0) {
+      cachedBomMeta = bomMeta;
+    } else if (Object.keys(cachedBomMeta).length > 0) {
+      for (const k of Object.keys(cachedBomMeta)) {
+        bomMeta[k] = cachedBomMeta[k];
+      }
+      schOpen = true;
+    }
     return { bomMeta, schOpen };
   }
 
-  async function extractPcbGeometry() {
+  async function extractPcbGeometry(bomMeta, diag) {
     const pcbData = {
       pcb_open: false,
       components: []
     };
     if (typeof eda !== "undefined" && eda.pcb_PrimitiveComponent && typeof eda.pcb_PrimitiveComponent.getAll === "function") {
       try {
-        const pcbComps = await eda.pcb_PrimitiveComponent.getAll();
+        let pcbComps = [];
+        try {
+          pcbComps = await eda.pcb_PrimitiveComponent.getAll();
+        } catch (eInitPcb) {
+          pcbComps = [];
+          if (diag) diag.pcb_init_getAll_err = String(eInitPcb && eInitPcb.message ? eInitPcb.message : eInitPcb);
+        }
+        if (!Array.isArray(pcbComps) || pcbComps.length === 0) {
+          try {
+            let pcbUuid = null;
+            if (eda.dmt_Pcb && typeof eda.dmt_Pcb.getAllPcbsInfo === "function") {
+              const pcbs = await eda.dmt_Pcb.getAllPcbsInfo();
+              if (diag) diag.dmt_pcbs_info = pcbs;
+              if (Array.isArray(pcbs) && pcbs.length > 0) {
+                pcbUuid = pcbs[0].uuid || pcbs[0].pcbUuid || (typeof pcbs[0] === "string" ? pcbs[0] : null);
+              }
+            }
+            if (!pcbUuid && eda.dmt_Pcb && typeof eda.dmt_Pcb.getAllPcbsUuid === "function") {
+              const uuids = await eda.dmt_Pcb.getAllPcbsUuid();
+              if (diag) diag.dmt_pcbs_uuid = uuids;
+              if (Array.isArray(uuids) && uuids.length > 0) {
+                pcbUuid = uuids[0];
+              }
+            }
+            if (!pcbUuid && eda.dmt_Board && typeof eda.dmt_Board.getAllBoardsInfo === "function") {
+              const boards = await eda.dmt_Board.getAllBoardsInfo();
+              if (diag) diag.dmt_boards_info = boards;
+              if (Array.isArray(boards) && boards.length > 0 && boards[0].pcb) {
+                pcbUuid = boards[0].pcb.uuid || boards[0].pcb;
+              }
+            }
+            if (diag) diag.target_pcb_uuid = pcbUuid;
+            if (pcbUuid && eda.dmt_EditorControl && typeof eda.dmt_EditorControl.openDocument === "function") {
+              const tabId = await eda.dmt_EditorControl.openDocument(pcbUuid);
+              if (diag) diag.opened_pcb_tab_id = tabId;
+              if (tabId && typeof eda.dmt_EditorControl.activateDocument === "function") {
+                try {
+                  await eda.dmt_EditorControl.activateDocument(tabId);
+                } catch (eActPcb) {
+                  if (diag) diag.pcb_activate_err = String(eActPcb && eActPcb.message ? eActPcb.message : eActPcb);
+                }
+              }
+              for (let attempt = 0; attempt < 6; attempt++) {
+                await new Promise((r) => setTimeout(r, 300));
+                try {
+                  pcbComps = await eda.pcb_PrimitiveComponent.getAll();
+                  if (Array.isArray(pcbComps) && pcbComps.length > 0) {
+                    if (diag) diag.pcb_retry_attempt = attempt + 1;
+                    break;
+                  }
+                } catch (eRetryPcb) {
+                  if (diag) diag.pcb_retry_err = String(eRetryPcb && eRetryPcb.message ? eRetryPcb.message : eRetryPcb);
+                }
+              }
+            }
+          } catch (switchErr) {
+            if (diag) diag.pcb_switch_err = String(switchErr && switchErr.message ? switchErr.message : switchErr);
+          }
+        }
         if (Array.isArray(pcbComps) && pcbComps.length > 0) {
           pcbData.pcb_open = true;
           for (const c of pcbComps) {
-            const des = typeof c.getState_Designator === "function" ? c.getState_Designator() : (c.designator || "");
-            if (!des) continue;
+            const props = extractCompProps(c);
+            if (!props.des) continue;
             const x = typeof c.getState_X === "function" ? c.getState_X() : 0;
             const y = typeof c.getState_Y === "function" ? c.getState_Y() : 0;
             const layer = typeof c.getState_Layer === "function" ? c.getState_Layer() : 1;
             const rot = typeof c.getState_Rotation === "function" ? c.getState_Rotation() : 0;
+
+            if (bomMeta) {
+              if (!bomMeta[props.des]) {
+                bomMeta[props.des] = {
+                  ref_des: props.des,
+                  value: props.value,
+                  mpn: props.mpn,
+                  footprint: props.footprint,
+                  lcsc_id: props.lcsc_id,
+                  datasheet: props.datasheet,
+                  sch_x: 0,
+                  sch_y: 0,
+                  pins: []
+                };
+              } else {
+                if (!bomMeta[props.des].value && props.value) bomMeta[props.des].value = props.value;
+                if (!bomMeta[props.des].mpn && props.mpn) bomMeta[props.des].mpn = props.mpn;
+                if (!bomMeta[props.des].footprint && props.footprint) bomMeta[props.des].footprint = props.footprint;
+                if (!bomMeta[props.des].lcsc_id && props.lcsc_id) bomMeta[props.des].lcsc_id = props.lcsc_id;
+                if (!bomMeta[props.des].datasheet && props.datasheet) bomMeta[props.des].datasheet = props.datasheet;
+              }
+            }
 
             const pads = [];
             if (typeof c.getAllPins === "function") {
@@ -121,7 +463,10 @@ var edaEsbuildExportName = (() => {
             }
 
             pcbData.components.push({
-              ref_des: des,
+              ref_des: props.des,
+              value: props.value,
+              package: props.footprint,
+              lcsc_id: props.lcsc_id,
               x: x,
               y: y,
               layer: layer,
@@ -132,18 +477,39 @@ var edaEsbuildExportName = (() => {
         }
       } catch (pcbErr) {}
     }
+    if (pcbData.components.length > 0) {
+      cachedPcbComponents = pcbData.components;
+    } else if (cachedPcbComponents.length > 0) {
+      pcbData.pcb_open = true;
+      pcbData.components = cachedPcbComponents;
+    }
     return pcbData;
+  }
+
+  async function getActiveProjectName() {
+    if (typeof eda !== "undefined" && eda.dmt_Project && typeof eda.dmt_Project.getCurrentProjectInfo === "function") {
+      try {
+        const info = await eda.dmt_Project.getCurrentProjectInfo();
+        if (info && (info.friendlyName || info.name || info.title)) {
+          return String(info.friendlyName || info.name || info.title);
+        }
+      } catch (e) {}
+    }
+    return "Active_EasyEDA_Project";
   }
 
   async function captureAndSendSchematic() {
     try {
-      const { bomMeta, schOpen } = await extractComponentMetadata();
-      const pcbData = await extractPcbGeometry();
+      const diag = { ext_version: "1.3.2" };
+      const projectName = await getActiveProjectName();
+      const { bomMeta, schOpen } = await extractComponentMetadata(diag);
+      const pcbData = await extractPcbGeometry(bomMeta, diag);
 
       let payload = null;
       if (Object.keys(bomMeta).length > 0 || (pcbData.components && pcbData.components.length > 0)) {
         payload = {
-          project_name: "EasyEDA_Active_Design",
+          project_name: projectName,
+          bridge_diag: diag,
           sch_open: schOpen,
           pcb_open: pcbData.pcb_open,
           pcb_components: pcbData.components,
@@ -151,6 +517,7 @@ var edaEsbuildExportName = (() => {
           components: Object.values(bomMeta).map((m) => ({
             ref_des: m.ref_des,
             value: m.value,
+            mpn: m.mpn || "",
             package: m.footprint,
             lcsc_id: m.lcsc_id,
             datasheet: m.datasheet,
@@ -175,15 +542,7 @@ var edaEsbuildExportName = (() => {
             bodyString,
             { headers: { "Content-Type": "application/json" } }
           );
-        } catch (e1) {
-          try {
-            resp = await eda.sys_ClientUrl.request(
-              ENDPOINT_URL,
-              "POST",
-              { headers: { "Content-Type": "application/json" }, body: bodyString }
-            );
-          } catch (e2) {}
-        }
+        } catch (e1) {}
       }
       if (!resp && typeof fetch === "function") {
         try {
@@ -201,19 +560,20 @@ var edaEsbuildExportName = (() => {
     }
   }
 
+  let pollStartTime = 0;
+  let fallbackIntervalId = null;
+
   async function pollMcpServer() {
-    if (isPolling) return;
+    const now = Date.now();
+    if (isPolling && now - pollStartTime < 5000) return;
     isPolling = true;
+    pollStartTime = now;
     try {
       let resp = null;
       if (typeof eda !== "undefined" && eda.sys_ClientUrl && typeof eda.sys_ClientUrl.request === "function") {
         try {
-          resp = await eda.sys_ClientUrl.request(POLL_URL, "GET", null, {});
-        } catch (e1) {
-          try {
-            resp = await eda.sys_ClientUrl.request(POLL_URL, "GET");
-          } catch (e2) {}
-        }
+          resp = await eda.sys_ClientUrl.request(POLL_URL, "GET");
+        } catch (e1) {}
       }
       if (!resp && typeof fetch === "function") {
         try {
@@ -236,6 +596,7 @@ var edaEsbuildExportName = (() => {
         }
         if (data && (data.command === "pull_schematic" || (typeof data === "string" && data.indexOf("pull_schematic") !== -1))) {
           await captureAndSendSchematic();
+          startMcpPullBridge();
         }
       }
     } catch (e) {
@@ -245,33 +606,26 @@ var edaEsbuildExportName = (() => {
     }
   }
 
-  let fallbackIntervalId = null;
-
   function startMcpPullBridge() {
     try {
-      if (typeof eda !== "undefined" && eda.sys_Timer && typeof eda.sys_Timer.setIntervalTimer === "function") {
-        eda.sys_Timer.setIntervalTimer(TIMER_ID, 800, pollMcpServer);
+      if (typeof eda !== "undefined" && eda.sys_Timer) {
+        if (typeof eda.sys_Timer.clearIntervalTimer === "function") {
+          try { eda.sys_Timer.clearIntervalTimer(TIMER_ID); } catch (e0) {}
+        }
+        if (typeof eda.sys_Timer.setIntervalTimer === "function") {
+          eda.sys_Timer.setIntervalTimer(TIMER_ID, 800, pollMcpServer);
+        }
       }
     } catch (e) {}
     try {
       if (typeof setInterval === "function" && !fallbackIntervalId) {
         fallbackIntervalId = setInterval(pollMcpServer, 800);
       }
-    } catch (e) {}
-    // Trigger an immediate check on startup
-    if (typeof setTimeout === "function") {
-      setTimeout(pollMcpServer, 100);
-    }
+    } catch (e2) {}
   }
 
   function activate(status, arg) {
     startMcpPullBridge();
-    // Perform a sync whenever activated or editors open
-    if (typeof setTimeout === "function") {
-      setTimeout(() => {
-        captureAndSendSchematic();
-      }, 300);
-    }
   }
 
   function deactivate() {
@@ -285,7 +639,7 @@ var edaEsbuildExportName = (() => {
         clearInterval(fallbackIntervalId);
         fallbackIntervalId = null;
       }
-    } catch (e) {}
+    } catch (e2) {}
   }
 
   // Ensure the background poll timer starts immediately whenever the script is loaded

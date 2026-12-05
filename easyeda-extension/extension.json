@@ -3,7 +3,7 @@
 	"uuid": "7a3e8c145b294d819b76f38b4c91a021",
 	"displayName": "Antigravity Reviewer",
 	"description": "Headless AI Schematic & PCB Reviewer connecting EasyEDA Pro to Antigravity",
-	"version": "1.2.0",
+	"version": "1.3.3",
 	"publisher": "Antigravity",
 	"engines": {
 		"eda": "^2.2.0"
