@@ -39,3 +39,4 @@ Thumbs.db
 parts_cache/.last_raw_payload.json
 parts_cache/.stale_raw_payload.json
 parts_cache/.stale_live_report.md
+parts_cache/.last_live_report.md

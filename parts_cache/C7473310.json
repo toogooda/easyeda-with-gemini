@@ -1,0 +1,13 @@
+{
+  "lcsc_id": "C7473310",
+  "part_number": "SMBJ6.0CA",
+  "part_type": "TVS_ARRAY",
+  "package": "SMB",
+  "pin_map": {
+    "1": "1",
+    "2": "2"
+  },
+  "ground_pins": ["1"],
+  "voltage_limits": {"vin_max": 6.0},
+  "notes": ["600W Bidirectional TVS Diode in DO-214AA (SMB) package, 6.0V Standoff, 10.3V Max Clamping"]
+}

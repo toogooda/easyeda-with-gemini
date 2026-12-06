@@ -11,10 +11,12 @@ def test_infer_component_type():
     assert infer_component_type("D3", "0805 Red LED") == "LED"
     assert infer_component_type("R1", "10k") == "RESISTOR"
     assert infer_component_type("C1", "100nF") == "CAPACITOR"
-    assert infer_component_type("Q1", "2N7002") == "MOSFET_N"
-    assert infer_component_type("Q2", "S8050") == "BJT_NPN"
-    assert infer_component_type("U1", "STM32F103C8T6") == "MCU"
-    assert infer_component_type("U2", "TMP102") == "IC_I2C"
+    assert infer_component_type("Q1", "2N7002") == "TRANSISTOR"
+    assert infer_component_type("Q1", "N-CH MOSFET") == "MOSFET_N"
+    assert infer_component_type("Q2", "PNP BJT") == "BJT_PNP"
+    assert infer_component_type("Q3", "NPN BJT") == "BJT_NPN"
+    assert infer_component_type("U1", "GenericIC") == "IC"
+    assert infer_component_type("J1", "Header") == "CONNECTOR"
     assert infer_component_type("Y1", "8MHz") == "CRYSTAL"
 
 

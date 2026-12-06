@@ -105,6 +105,34 @@ class Pin:
 
 
 @dataclass
+class PcbPad:
+    pad_number: str
+    net: str
+    x: float
+    y: float
+
+
+@dataclass
+class PcbComponent:
+    ref_des: str
+    x: float
+    y: float
+    layer: int = 1
+    rotation: float = 0.0
+    pads: Dict[str, PcbPad] = field(default_factory=dict)
+
+    def get_pad(self, pad_number: str) -> Optional[PcbPad]:
+        return self.pads.get(str(pad_number))
+
+    def get_pad_on_net(self, net_name: str) -> Optional[PcbPad]:
+        norm = net_name.upper()
+        for p in self.pads.values():
+            if p.net.upper() == norm:
+                return p
+        return None
+
+
+@dataclass
 class Component:
     ref_des: str
     value: str
@@ -112,6 +140,8 @@ class Component:
     lcsc_id: Optional[str] = None
     datasheet: Optional[str] = None
     comp_type: str = ""
+    sch_x: Optional[float] = None
+    sch_y: Optional[float] = None
     pins: Dict[str, Pin] = field(default_factory=dict)
 
     def add_pin(self, pin: Pin) -> None:
@@ -169,7 +199,10 @@ class SchematicGraph:
     version: str = "1.0"
     source_path: str = ""
     bom_path: str = ""
+    sch_open: bool = False
+    pcb_open: bool = False
     components: Dict[str, Component] = field(default_factory=dict)
+    pcb_components: Dict[str, PcbComponent] = field(default_factory=dict)
     nets: Dict[str, Net] = field(default_factory=dict)
 
     def add_component(self, comp: Component) -> None:
@@ -186,6 +219,9 @@ class SchematicGraph:
 
     def get_component(self, ref_des: str) -> Optional[Component]:
         return self.components.get(ref_des)
+
+    def get_pcb_component(self, ref_des: str) -> Optional[PcbComponent]:
+        return self.pcb_components.get(ref_des)
 
     def get_net(self, net_name: str) -> Optional[Net]:
         return self.nets.get(net_name)

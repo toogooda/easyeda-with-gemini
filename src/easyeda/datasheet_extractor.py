@@ -140,6 +140,16 @@ def merge_bom_into_graph(graph: SchematicGraph, bom_data: Dict[str, Dict[str, st
             fp = meta.get("footprint", "")
             if not comp.package and fp and fp != "[object Object]":
                 comp.package = fp
+            if "sch_x" in meta and meta["sch_x"] is not None:
+                try:
+                    comp.sch_x = float(meta["sch_x"])
+                except (ValueError, TypeError):
+                    pass
+            if "sch_y" in meta and meta["sch_y"] is not None:
+                try:
+                    comp.sch_y = float(meta["sch_y"])
+                except (ValueError, TypeError):
+                    pass
             # Re-evaluate component type with newly acquired value and package
             new_type = infer_component_type(comp.ref_des, comp.value, comp.lcsc_id, comp.package)
             if new_type != "UNKNOWN" and (comp.comp_type in ("UNKNOWN", "IC") or new_type != "IC"):

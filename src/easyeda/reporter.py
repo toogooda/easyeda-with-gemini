@@ -1,14 +1,9 @@
 from __future__ import annotations
-from pathlib import Path
-from typing import Dict, List, Optional
+import math
+from typing import Any, Dict, List, Optional, Tuple
 
-from .models import Component, SchematicGraph, CheckResult, CheckStatus
+from .models import Component, Pin, SchematicGraph
 from .parts_manager import PartsManager
-from .checker_diodes import check_all_diodes_and_leds, get_diode_pins, _find_led_series_resistor
-from .checker_transistors import check_all_transistors, get_bjt_pins, get_mosfet_pins, _find_pull_resistor
-from .checker_ics import check_ic_decoupling, check_i2c_peripheral
-from .checker_mcu import check_microcontroller
-from .checker_buses import check_bus_crossovers
 
 
 def is_connector_or_mechanical(comp: Component) -> bool:
@@ -16,153 +11,299 @@ def is_connector_or_mechanical(comp: Component) -> bool:
     if comp.comp_type in ("MCU", "IC_I2C", "I2C_SENSOR", "REGULATOR", "TRANSCEIVER", "TVS_ARRAY"):
         return False
     ref_up = comp.ref_des.upper()
-    if ref_up.startswith(("J", "H", "TP", "FID", "MH", "PAD")):
+    if ref_up.startswith(("J", "H", "TP", "FID", "MH", "PAD", "CN", "CON")):
         return True
     pkg_up = (comp.package or "").upper()
     val_up = (comp.value or "").upper()
     type_up = (comp.comp_type or "").upper()
-    keywords = [
-        "CONN", "HEADER", "SOCKET", "TERMINAL", "PLUG", "JACK", "JST",
-        "PH-SM", "SIP2P", "POGO", "REED", "TESTPOINT", "FIDUCIAL", "MOUNTING"
-    ]
+    keywords = (
+        "CONN", "HEADER", "HDR-", "SOCKET", "TERMINAL", "PLUG", "JACK", "JST",
+        "PH-SM", "SIP2P", "POGO", "REED", "TESTPOINT", "FIDUCIAL", "MOUNTING",
+        "PINHEADER", "SOLDERPAD"
+    )
     if any(kw in pkg_up for kw in keywords) or any(kw in val_up for kw in keywords) or any(kw in type_up for kw in keywords):
-        return True
-    if any(pad in pkg_up for pad in ["_PAD", "POGO_PAD", "SOLDERPAD", "REEDSWITCH"]):
         return True
     return False
 
 
-def get_component_functional_description(comp: Component, profile: Optional[Any] = None) -> str:
-    """Resolves a human-readable functional title for an IC header."""
-    if profile:
-        if getattr(profile, "description", None):
-            return profile.description
-        if profile.part_type == "REGULATOR":
-            vout = profile.voltage_limits.get("vout")
-            return f"{vout}V LDO Voltage Regulator" if vout else "Linear Voltage Regulator"
-        elif profile.part_type == "I2C_SENSOR":
-            return "I2C Sensor / Peripheral"
-        elif profile.part_type == "TRANSCEIVER":
-            return "Wireless Transceiver Module"
-        elif profile.part_type == "TVS_ARRAY":
-            return "Multi-Channel TVS ESD Protection Array"
-    val_up = (comp.value or "").upper()
-    if "HT7333" in val_up:
-        return "3.3V LDO Voltage Regulator"
-    elif "HT7350" in val_up:
-        return "5.0V LDO Voltage Regulator"
-    elif "INA226" in val_up:
-        return "Bidirectional Current/Power Monitor"
-    elif any(r in val_up for r in ["RA-01", "SX1262", "SX1278", "LORA"]):
-        return "SX1262 LoRa Wireless Transceiver Module"
-    elif "SP720" in val_up:
-        return "14-Channel TVS ESD Protection Array"
-    elif any(ldo in val_up for ldo in ["AMS1117", "LM1117", "ME6211", "LP2985"]):
-        return "Low-Dropout Voltage Regulator"
-    return ""
+def _sort_key_ref(ref_des: str) -> Tuple[str, int, str]:
+    prefix = "".join(ch for ch in ref_des if ch.isalpha())
+    digits = "".join(ch for ch in ref_des if ch.isdigit())
+    num = int(digits) if digits else 9999
+    return (prefix, num, ref_des)
+
+
+def _sort_key_pin(pin: Pin) -> Tuple[int, str]:
+    return (int(pin.number) if pin.number.isdigit() else 9999, pin.number)
+
+
+def _resolve_pin_name(pin: Pin, prof: Optional[Any]) -> str:
+    p_name = pin.name if (pin.name and pin.name != pin.number) else ""
+    if not p_name and prof and getattr(prof, "pin_map", None):
+        mapped = prof.pin_map.get(str(pin.number))
+        if mapped:
+            p_name = str(mapped)
+    return p_name or pin.number
+
+
+def _format_peer_connections(comp_ref: str, net_name: str, graph: SchematicGraph, max_items: int = 8) -> str:
+    """Lists other component pins connected to `net_name` along with their component values."""
+    if not net_name or net_name.upper() in ("NC", "UNCONNECTED", ""):
+        return "-"
+    net_obj = graph.get_net(net_name)
+    if not net_obj:
+        return "-"
+
+    peers: List[str] = []
+    for p in net_obj.pins:
+        if p.component_ref == comp_ref:
+            continue
+        other_comp = graph.get_component(p.component_ref)
+        other_val = f" ({other_comp.value})" if (other_comp and other_comp.value) else ""
+        p_label = f"{p.name}" if (p.name and p.name != p.number) else f"Pin{p.number}"
+        peers.append(f"{p.component_ref}.{p_label}{other_val}")
+
+    if not peers:
+        return "-"
+    peers.sort()
+    if len(peers) > max_items:
+        return ", ".join(peers[:max_items]) + f" (+{len(peers) - max_items} more)"
+    return ", ".join(peers)
+
+
+def _find_ground_nets(graph: SchematicGraph) -> List[str]:
+    gnd_nets = [n.name for n in graph.nets.values() if n.is_ground]
+    if "GND" not in gnd_nets and graph.get_net("GND"):
+        gnd_nets.append("GND")
+    return gnd_nets or ["GND"]
+
+
+def _find_caps_to_ground(net_name: str, graph: SchematicGraph) -> List[Component]:
+    if not net_name or net_name.upper() in ("NC", "UNCONNECTED", ""):
+        return []
+    gnd_nets = _find_ground_nets(graph)
+    if net_name in gnd_nets:
+        return []
+    seen = set()
+    caps: List[Component] = []
+    for gnd in gnd_nets:
+        for c in graph.find_capacitors_between(net_name, gnd):
+            if c.ref_des not in seen:
+                seen.add(c.ref_des)
+                caps.append(c)
+    caps.sort(key=lambda c: _sort_key_ref(c.ref_des))
+    return caps
+
+
+def generate_decoupling_proximity_section(
+    comp: Component,
+    graph: SchematicGraph,
+    parts_manager: Optional[PartsManager] = None
+) -> List[str]:
+    """Generates factual pad-to-pad physical PCB decoupling proximity telemetry for an IC or MCU."""
+    lines: List[str] = []
+    prof = parts_manager.find_profile(comp.lcsc_id or "", comp.value or "") if parts_manager else None
+    gnd_nets = set(_find_ground_nets(graph))
+
+    candidate_pins: List[Pin] = []
+    seen_pin_nums = set()
+
+    # 1. Include any pins explicitly listed as power_pins in cached PartProfile
+    if prof and getattr(prof, "power_pins", None):
+        for p_spec in prof.power_pins:
+            num = str(p_spec.get("pin", ""))
+            name = str(p_spec.get("name", "")).upper()
+            p = comp.get_pin(num) or (comp.get_pin_by_name(name) if name else None)
+            if p and p.number not in seen_pin_nums and p.net not in gnd_nets:
+                candidate_pins.append(p)
+                seen_pin_nums.add(p.number)
+
+    # 2. Include any non-ground pin whose pin name indicates supply/reference OR whose connected net has capacitors to GND
+    supply_pin_tokens = ("VDD", "VCC", "VIN", "VOUT", "VBAT", "VS", "V+", "AVDD", "DVDD", "VREF", "VCAP")
+    for pin in sorted(comp.pins.values(), key=_sort_key_pin):
+        if pin.number in seen_pin_nums:
+            continue
+        net_name = pin.net or ""
+        net_obj = graph.get_net(net_name) if net_name else None
+        p_name_up = _resolve_pin_name(pin, prof).upper()
+
+        if net_name in gnd_nets or (net_obj and net_obj.is_ground) or p_name_up in ("GND", "VSS", "AGND", "PGND", "0V"):
+            continue
+
+        rail_caps = _find_caps_to_ground(net_name, graph)
+        is_supply_pin = any(tok in p_name_up for tok in supply_pin_tokens) or bool(net_obj and net_obj.is_power)
+
+        if is_supply_pin or len(rail_caps) > 0:
+            candidate_pins.append(pin)
+            seen_pin_nums.add(pin.number)
+
+    if not candidate_pins:
+        return lines
+
+    lines.append("#### Physical PCB Decoupling Proximity Telemetry")
+
+    if not graph.pcb_open or not graph.pcb_components:
+        lines.append("*PCB layout geometry not present in payload (open the PCB tab in EasyEDA Pro to capture pad-to-pad physical coordinates).*")
+        lines.append("")
+        return lines
+
+    lines.append("| IC Pin | Net | Nearest PCB Cap (Pad-to-Pad) | Distance (mm) | Cap Value | PCB Layer | Schematic-Closest Cap | All Caps on Net (Pad-to-Pad mm) |")
+    lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+
+    pcb_ic = graph.get_pcb_component(comp.ref_des)
+
+    for pin in sorted(candidate_pins, key=_sort_key_pin):
+        p_name = _resolve_pin_name(pin, prof)
+        pin_label = f"Pin {pin.number} ({p_name})" if p_name != pin.number else f"Pin {pin.number}"
+        net_name = pin.net or "NC"
+        rail_caps = _find_caps_to_ground(net_name, graph)
+
+        if not rail_caps:
+            lines.append(f"| {pin_label} | {net_name} | None | - | - | - | None | None connected between `{net_name}` and GND |")
+            continue
+
+        ic_x, ic_y = (0.0, 0.0)
+        ic_layer = 1
+        if pcb_ic:
+            ic_layer = pcb_ic.layer
+            ic_pad = pcb_ic.get_pad(pin.number) or pcb_ic.get_pad_on_net(net_name)
+            if ic_pad:
+                ic_x, ic_y = ic_pad.x, ic_pad.y
+            else:
+                ic_x, ic_y = pcb_ic.x, pcb_ic.y
+
+        cap_distances: List[Tuple[Component, float, int]] = []
+        for c in rail_caps:
+            pcb_c = graph.get_pcb_component(c.ref_des)
+            if pcb_c:
+                c_pad = pcb_c.get_pad_on_net(net_name)
+                c_x = c_pad.x if c_pad else pcb_c.x
+                c_y = c_pad.y if c_pad else pcb_c.y
+                c_layer = pcb_c.layer
+                raw_dist = math.sqrt((c_x - ic_x) ** 2 + (c_y - ic_y) ** 2)
+                # EasyEDA Pro PCB canvas coordinates > 50 are in mils (1 mil = 0.0254 mm)
+                dist_mm = raw_dist * 0.0254 if raw_dist > 50.0 else raw_dist
+                cap_distances.append((c, dist_mm, c_layer))
+
+        if not cap_distances:
+            cap_names = ", ".join(f"{c.ref_des} ({c.value})" for c in rail_caps)
+            lines.append(f"| {pin_label} | {net_name} | Unplaced on PCB | - | - | - | - | {cap_names} |")
+            continue
+
+        cap_distances.sort(key=lambda item: item[1])
+        nearest_c, nearest_dist, cap_layer = cap_distances[0]
+
+        # Schematic-closest capacitor on the same rail (if schematic coordinates exist)
+        sch_intent_label = "-"
+        if comp.sch_x is not None and comp.sch_y is not None and (comp.sch_x != 0 or comp.sch_y != 0):
+            sch_candidates: List[Tuple[Component, float]] = []
+            for c in rail_caps:
+                if c.sch_x is not None and c.sch_y is not None and (c.sch_x != 0 or c.sch_y != 0):
+                    d_sch = math.sqrt((c.sch_x - comp.sch_x) ** 2 + (c.sch_y - comp.sch_y) ** 2)
+                    sch_candidates.append((c, d_sch))
+            if sch_candidates:
+                sch_candidates.sort(key=lambda item: item[1])
+                sch_c = sch_candidates[0][0]
+                sch_pcb_dist = next((d for c_item, d, _ in cap_distances if c_item.ref_des == sch_c.ref_des), None)
+                if sch_pcb_dist is not None:
+                    sch_intent_label = f"{sch_c.ref_des} ({sch_pcb_dist:.2f} mm on PCB)"
+                else:
+                    sch_intent_label = sch_c.ref_des
+
+        layer_label = f"L{cap_layer} (Same as IC L{ic_layer})" if cap_layer == ic_layer else f"L{cap_layer} (IC on L{ic_layer})"
+        all_caps_str = ", ".join(
+            f"{c_item.ref_des} ({c_item.value or '?'} @ {d:.2f} mm)"
+            for c_item, d, _ in cap_distances[:6]
+        )
+        if len(cap_distances) > 6:
+            all_caps_str += f" (+{len(cap_distances) - 6} more)"
+
+        lines.append(
+            f"| {pin_label} | {net_name} | {nearest_c.ref_des} | {nearest_dist:.2f} mm | {nearest_c.value or '-'} | {layer_label} | {sch_intent_label} | {all_caps_str} |"
+        )
+
+    lines.append("")
+    return lines
+
+
+def _render_ic_block(
+    comp: Component,
+    graph: SchematicGraph,
+    parts_manager: PartsManager
+) -> List[str]:
+    """Renders factual metadata, pin-to-net table, and PCB decoupling proximity table for an IC or MCU."""
+    lines: List[str] = []
+    prof = parts_manager.find_profile(comp.lcsc_id or "", comp.value or "")
+    val_display = comp.value or (prof.part_number if prof else "Unlabeled")
+    desc = getattr(prof, "description", "") if prof else ""
+    if not desc and prof and getattr(prof, "part_type", ""):
+        desc = prof.part_type
+    header_suffix = f" ({desc})" if desc else ""
+
+    lines.append(f"### {comp.ref_des}: {val_display}{header_suffix}")
+
+    meta_items: List[str] = []
+    if comp.package:
+        meta_items.append(f"**Package:** `{comp.package}`")
+    if comp.lcsc_id:
+        meta_items.append(f"**LCSC ID:** `{comp.lcsc_id}`")
+    if prof:
+        meta_items.append(f"**Cached Profile:** `{prof.part_number}` (`{prof.part_type}`)")
+    else:
+        meta_items.append("**Cached Profile:** `None`")
+    if comp.datasheet:
+        meta_items.append(f"**Datasheet:** [{comp.datasheet}]({comp.datasheet})")
+    lines.append("* " + " | ".join(meta_items))
+
+    if prof:
+        if getattr(prof, "voltage_limits", None):
+            v_str = ", ".join(f"{k}={v}" for k, v in prof.voltage_limits.items())
+            lines.append(f"* **Profile Voltage Specs:** `{v_str}`")
+        if getattr(prof, "address_base", None) or getattr(prof, "i2c_addresses", None):
+            addr_info = []
+            if getattr(prof, "address_base", None):
+                addr_info.append(f"base={prof.address_base}")
+            if getattr(prof, "address_pins", None):
+                addr_info.append(f"pins={','.join(prof.address_pins)}")
+            if getattr(prof, "i2c_addresses", None):
+                addr_info.append(f"map={prof.i2c_addresses}")
+            lines.append(f"* **Profile I2C Addressing:** `{'; '.join(addr_info)}`")
+        if getattr(prof, "notes", None):
+            for note in prof.notes:
+                lines.append(f"* **Profile Note:** {note}")
+
+    if comp.pins:
+        lines.append("")
+        lines.append("| Pin # | Pin Name | Connected Net | Capacitors to GND on Net | Peer Connections on Net |")
+        lines.append("| :--- | :--- | :--- | :--- | :--- |")
+        for pin in sorted(comp.pins.values(), key=_sort_key_pin):
+            p_name = _resolve_pin_name(pin, prof)
+            net_name = pin.net or "NC"
+            caps = _find_caps_to_ground(net_name, graph)
+            cap_str = ", ".join(f"{c.ref_des} ({c.value or '?'})" for c in caps[:4]) if caps else "-"
+            if len(caps) > 4:
+                cap_str += f" (+{len(caps) - 4} more)"
+            peers_str = _format_peer_connections(comp.ref_des, net_name, graph)
+            lines.append(f"| {pin.number} | {p_name} | {net_name} | {cap_str} | {peers_str} |")
+        lines.append("")
+
+    lines.extend(generate_decoupling_proximity_section(comp, graph, parts_manager))
+    return lines
 
 
 def generate_schematic_report(graph: SchematicGraph, parts_manager: Optional[PartsManager] = None) -> str:
-    """Runs all schematic audit checks and formats a comprehensive, rendered Markdown report."""
+    """
+    Formats a 100% factual, circuit-agnostic engineering telemetry and PCB proximity report.
+    Contains zero hardcoded component/net judgments or automated pass/fail badges.
+    """
     if parts_manager is None:
         parts_manager = PartsManager()
 
-    diode_led_results = check_all_diodes_and_leds(graph, parts_manager)
-    transistor_results = check_all_transistors(graph, parts_manager)
-
-    # Track components already audited in specialized sections to prevent duplicates
-    audited_components = set()
-    for r in diode_led_results:
-        audited_components.add(r.ref_des)
-    for r in transistor_results:
-        audited_components.add(r.ref_des)
-
-    # IC and MCU checks
-    ic_results: Dict[str, List[CheckResult]] = {}
-    mcu_results: Dict[str, List[CheckResult]] = {}
-    bus_results: Dict[str, List[CheckResult]] = {}
-
-    for comp in graph.components.values():
-        if comp.ref_des in audited_components:
-            continue
-
-        if is_connector_or_mechanical(comp):
-            continue
-
-        c_type = comp.comp_type.upper()
-        val = comp.value.upper()
-        profile = parts_manager.find_profile(comp.lcsc_id or "", comp.value or "") if parts_manager else None
-
-        is_mcu = (
-            "MCU" in c_type
-            or any(m in val for m in ["STM32", "ESP32", "RP2040", "ATMEGA", "PIC"])
-            or (profile is not None and (profile.part_type == "MCU" or any(m in profile.part_number.upper() for m in ["STM32", "ESP32", "RP2040", "ATMEGA", "PIC"])))
-            or (comp.datasheet and any(m in comp.datasheet.upper() for m in ["STM32", "ESP32", "RP2040", "ATMEGA", "PIC"]))
-        )
-
-        if is_mcu:
-            audited_components.add(comp.ref_des)
-            mcu_results[comp.ref_des] = check_microcontroller(comp, graph, parts_manager)
-            bus_results[comp.ref_des] = check_bus_crossovers(comp, graph, parts_manager)
-        elif comp.ref_des.startswith("U") or "IC" in c_type:
-            audited_components.add(comp.ref_des)
-            checks: List[CheckResult] = []
-            checks.extend(check_ic_decoupling(comp, graph, parts_manager))
-            is_i2c = (
-                "I2C" in c_type
-                or any(s in val for s in ["TMP", "BMP", "BME", "AHT", "SHT", "MPU", "INA226", "24AA", "24LC"])
-                or (profile is not None and (profile.part_type in ("I2C_SENSOR", "IC_I2C") or bool(profile.i2c_addresses) or bool(profile.address_base)))
-                or (comp.datasheet and any(s in comp.datasheet.upper() for s in ["TMP", "BMP", "BME", "AHT", "SHT", "MPU", "INA226", "24AA", "24LC"]))
-            )
-            if is_i2c:
-                checks.extend(check_i2c_peripheral(comp, graph, parts_manager))
-            # Zero-suppression: always record all ICs even if no automated checks triggered
-            ic_results[comp.ref_des] = checks
-
-    # Check for I2C Address Collisions across devices on the same bus
-    i2c_devices_by_bus: Dict[str, Dict[str, List[str]]] = {}
-    for ref_des, checks in ic_results.items():
-        comp = graph.get_component(ref_des)
-        sda_pin = comp.find_pin_matching(r"^SDA") or (comp.get_pin_by_name("SDA") if comp else None)
-        bus_name = sda_pin.net if sda_pin else "I2C"
-        for c in checks:
-            if "i2c_address" in c.details:
-                addr = c.details["i2c_address"]
-                i2c_devices_by_bus.setdefault(bus_name, {}).setdefault(addr, []).append(ref_des)
-
-    for bus_name, addrs in i2c_devices_by_bus.items():
-        for addr, ref_list in addrs.items():
-            if len(ref_list) > 1:
-                collision_result = CheckResult(
-                    ref_des=ref_list[0],
-                    component_type="IC_I2C",
-                    status=CheckStatus.FAIL,
-                    message=f"I2C Address Collision: Devices {', '.join(ref_list)} on bus '{bus_name}' share identical 7-bit address {addr}!",
-                    details={"i2c_address": addr, "conflicting_devices": ", ".join(ref_list), "bus": bus_name}
-                )
-                ic_results[ref_list[0]].append(collision_result)
-
-    # Count issues
-    all_results: List[CheckResult] = []
-    all_results.extend(diode_led_results)
-    all_results.extend(transistor_results)
-    for res_list in ic_results.values():
-        all_results.extend(res_list)
-    for res_list in mcu_results.values():
-        all_results.extend(res_list)
-    for res_list in bus_results.values():
-        all_results.extend(res_list)
-
-    critical_items = [r for r in all_results if r.status == CheckStatus.FAIL]
-    warning_items = [r for r in all_results if r.status == CheckStatus.WARN]
-    pass_items = [r for r in all_results if r.status == CheckStatus.PASS]
-
-    # Build Markdown Document
     md: List[str] = []
     title = graph.project_name or "Untitled Board"
-    md.append(f"# Schematic Review Report: {title}")
-    
-    meta_info = []
+    md.append(f"# Schematic & PCB Telemetry Report: {title}")
+
+    meta_info: List[str] = []
     if getattr(graph, "source_path", None):
         meta_info.append(f"**Source:** `{graph.source_path}`")
     elif graph.project_name:
@@ -171,222 +312,183 @@ def generate_schematic_report(graph: SchematicGraph, parts_manager: Optional[Par
         meta_info.append(f"**BOM:** `{graph.bom_path}`")
     meta_info.append(f"**Components:** {len(graph.components)}")
     meta_info.append(f"**Nets:** {len(graph.nets)}")
-    if meta_info:
-        md.append(" | ".join(meta_info))
+    meta_info.append(f"**PCB Geometry Captured:** `{'Yes' if (graph.pcb_open and graph.pcb_components) else 'No'}`")
+    md.append(" | ".join(meta_info))
     md.append("")
 
-    # Executive Summary of Issues (Upfront)
-    md.append("## Summary of Issues")
-    md.append(f"* 🔴 **CRITICAL ({len(critical_items)}):**")
-    if not critical_items:
-        md.append("  * None detected!")
-    else:
-        for it in critical_items:
-            md.append(f"  * **{it.ref_des}:** {it.message}")
+    # Categorize components
+    diodes_and_leds: List[Component] = []
+    transistors: List[Component] = []
+    mcus: List[Component] = []
+    ics: List[Component] = []
+    crystals: List[Component] = []
+    connectors: List[Component] = []
+    unprofiled_active: List[Component] = []
 
-    md.append(f"* 🟡 **WARNING ({len(warning_items)}):**")
-    if not warning_items:
-        md.append("  * None detected.")
-    else:
-        for it in warning_items:
-            md.append(f"  * **{it.ref_des}:** {it.message}")
+    for comp in sorted(graph.components.values(), key=lambda c: _sort_key_ref(c.ref_des)):
+        if is_connector_or_mechanical(comp):
+            connectors.append(comp)
+            continue
 
-    i2c_entries = []
-    seen_i2c_refs = set()
-    for r in all_results:
-        if "i2c_address" in r.details and r.ref_des not in seen_i2c_refs:
-            seen_i2c_refs.add(r.ref_des)
-            comp = graph.get_component(r.ref_des)
-            val = comp.value if (comp and comp.value and comp.value != "{Value}") else ""
-            if val:
-                i2c_entries.append(f"{r.ref_des} ({val}) @ {r.details['i2c_address']}")
+        ref_up = comp.ref_des.upper()
+        c_type = (comp.comp_type or "").upper()
+        prof = parts_manager.find_profile(comp.lcsc_id or "", comp.value or "")
+        prof_type = (prof.part_type.upper() if (prof and prof.part_type) else "")
+
+        if ref_up.startswith(("R", "C", "L", "FB")) and c_type in ("RESISTOR", "CAPACITOR", "INDUCTOR", "FERRITE_BEAD"):
+            continue
+
+        if ref_up.startswith(("Y", "X", "XTAL")) or c_type == "CRYSTAL":
+            crystals.append(comp)
+            continue
+
+        if ref_up.startswith(("D", "LED", "TVS", "ZD", "CR")) or c_type in ("DIODE", "LED") or prof_type in ("DIODE", "LED", "SCHOTTKY", "ZENER", "TVS", "TVS_ARRAY"):
+            diodes_and_leds.append(comp)
+            if not prof and comp.lcsc_id:
+                unprofiled_active.append(comp)
+            continue
+
+        if ref_up.startswith(("Q", "VT", "TR")) or "BJT" in c_type or "MOSFET" in c_type or c_type == "TRANSISTOR" or "BJT" in prof_type or "MOSFET" in prof_type:
+            transistors.append(comp)
+            if not prof and comp.lcsc_id:
+                unprofiled_active.append(comp)
+            continue
+
+        if ref_up.startswith(("U", "IC")) or "IC" in c_type or "MCU" in c_type:
+            if not prof and comp.lcsc_id:
+                unprofiled_active.append(comp)
+            is_mcu = (
+                prof_type == "MCU"
+                or c_type == "MCU"
+                or len(comp.pins) >= 20
+            )
+            if is_mcu:
+                mcus.append(comp)
             else:
-                i2c_entries.append(f"{r.ref_des} @ {r.details['i2c_address']}")
+                ics.append(comp)
+            continue
 
-    md.append(f"* 🟢 **INFO & PASS ({len(pass_items)} checks passed):**")
-    if i2c_entries:
-        md.append(f"  * Detected I2C Devices: {', '.join(i2c_entries)}")
-
-    md.append("")
-    md.append("> [!IMPORTANT]")
-    md.append("> **Senior Engineering Review Required:** The tables below present raw pinout and netlist telemetry extracted from the schematic. Reviewing AI agents must cross-reference physical pin assignments against the Zero-Trust Engineering Review Checklist in `SKILL.md` (verifying BJT/FET power and load orientations, diode polarities, ballast resistors, and MCU pin alternate functions) to author the final engineering critique.")
+    # Unprofiled Active Component Inventory (for JIT Part Profile Caching)
+    md.append("## 0. Active Component Profile Inventory")
+    if not unprofiled_active:
+        md.append("All active components (`D*`, `Q*`, `U*`) with LCSC IDs have cached electrical profiles in `parts_cache/`.")
+    else:
+        md.append("The following active components do not yet have a cached profile in `parts_cache/<LCSC_ID>.json`:")
+        md.append("")
+        md.append("| Designator | Value / MPN | Package | LCSC ID | Datasheet |")
+        md.append("| :--- | :--- | :--- | :--- | :--- |")
+        for c in unprofiled_active:
+            ds = f"[Link]({c.datasheet})" if c.datasheet else "-"
+            md.append(f"| {c.ref_des} | {c.value or '-'} | {c.package or '-'} | `{c.lcsc_id}` | {ds} |")
     md.append("")
     md.append("---")
     md.append("")
 
-    # 1. Diodes & LEDs (Polarity & Ballast Telemetry)
-    md.append("## 1. Diodes & LEDs (Polarity & Ballast Telemetry)")
-    md.append("| Designator | Part Number | Package | Type | Anode (Pin & Net) | Cathode (Pin & Net) | Series Resistor | Status | Notes |")
-    md.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
-
-    for r in diode_led_results:
-        comp = graph.get_component(r.ref_des)
-        part_num = comp.value if comp else ""
-        pkg = comp.package if (comp and comp.package) else "-"
-        c_type = r.component_type or (comp.comp_type if comp else "DIODE")
-        if c_type == "TVS_ARRAY":
-            a_net = f"GND (`{r.details.get('gnd_net', 'GND')}`)"
-            c_net = f"V+ (`{r.details.get('v_plus_net', '-')}`)"
-            res_info = "N/A"
-        else:
-            anode, cathode = get_diode_pins(comp, parts_manager) if comp else (None, None)
-            a_net = f"Pin {anode.number} (`{anode.net}`)" if anode else "-"
-            c_net = f"Pin {cathode.number} (`{cathode.net}`)" if cathode else "-"
-            res_info = r.details.get("resistor", "None")
-            if res_info != "None" and "value" in r.details:
-                res_info += f" ({r.details['value']})"
-        md.append(f"| {r.ref_des} | {part_num} | {pkg} | {c_type} | {a_net} | {c_net} | {res_info} | {r.badge} | {r.message} |")
-    md.append("")
-
-    # 2. Transistors & FETs (Switching & Pinout Telemetry)
-    md.append("## 2. Transistors & FETs (Switching & Pinout Telemetry)")
-    md.append("| Designator | Part Number | Package | Type | Base / Gate | Collector / Drain | Emitter / Source | Series R | Bias / Pull R | Status | Notes |")
-    md.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
-
-    for r in transistor_results:
-        comp = graph.get_component(r.ref_des)
-        part_num = comp.value if comp else ""
-        pkg = comp.package if (comp and comp.package) else "-"
-        c_type = r.component_type
-        if "MOSFET" in c_type:
-            gate, source, drain = get_mosfet_pins(comp, parts_manager) if comp else (None, None, None)
-            g_str = f"Pin {gate.number} (`{gate.net}`)" if gate else "-"
-            d_str = f"Pin {drain.number} (`{drain.net}`)" if drain else "-"
-            s_str = f"Pin {source.number} (`{source.net}`)" if source else "-"
-            series_r = r.details.get("resistor", "None")
-            pull_r = r.details.get("pulldown") or r.details.get("pullup", "None")
-            if pull_r != "None" and "value" in r.details:
-                pull_r += f" ({r.details['value']})"
-        else:
-            base, emitter, collector = get_bjt_pins(comp, parts_manager) if comp else (None, None, None)
-            g_str = f"Pin {base.number} (`{base.net}`)" if base else "-"
-            d_str = f"Pin {collector.number} (`{collector.net}`)" if collector else "-"
-            s_str = f"Pin {emitter.number} (`{emitter.net}`)" if emitter else "-"
-            series_r = r.details.get("resistor", "None")
-            if series_r != "None" and "value" in r.details:
-                series_r += f" ({r.details['value']})"
-            pull_r = "None"
-            if base:
-                net_b = graph.get_net(base.net)
-                if net_b:
-                    for pin in net_b.pins:
-                        if pin.component_ref != r.ref_des:
-                            c = graph.get_component(pin.component_ref)
-                            if c and (c.ref_des.startswith("R") or c.comp_type == "RESISTOR"):
-                                if series_r == "None" or c.ref_des not in series_r:
-                                    pull_r = f"{c.ref_des} ({c.value})"
-                                    break
-        md.append(f"| {r.ref_des} | {part_num} | {pkg} | {c_type} | {g_str} | {d_str} | {s_str} | {series_r} | {pull_r} | {r.badge} | {r.message} |")
-    md.append("")
-
-    # 3. ICs & Peripherals
-    md.append("## 3. ICs & Peripherals")
-    if not ic_results:
-        md.append("*No discrete ICs or I2C sensors identified.*")
+    # 1. Diodes, LEDs & Protection Devices
+    md.append("## 1. Diodes, LEDs & Protection Devices (Pin & Net Telemetry)")
+    if not diodes_and_leds:
+        md.append("*No diodes, LEDs, or protection arrays identified.*")
     else:
-        for ref_des, checks in ic_results.items():
-            comp = graph.get_component(ref_des)
-            val = comp.value if comp else ""
-            prof = parts_manager.find_profile(comp.lcsc_id or "", comp.value or "") if (parts_manager and comp) else None
-            if not val and prof:
-                val = prof.part_number
-            desc = get_component_functional_description(comp, prof)
-            desc_str = f" - {desc}" if desc else ""
-            i2c_addr = next((c.details.get("i2c_address") for c in checks if "i2c_address" in c.details), None)
-            addr_header = f" [7-bit I2C: {i2c_addr}]" if i2c_addr else ""
-            md.append(f"### {ref_des}: {val}{desc_str}{addr_header}")
-            
-            meta_items = []
-            if comp and comp.package:
-                meta_items.append(f"**Package:** `{comp.package}`")
-            if comp and comp.lcsc_id:
-                meta_items.append(f"**LCSC ID:** `{comp.lcsc_id}`")
-            if comp and comp.datasheet:
-                meta_items.append(f"**Datasheet:** [{comp.datasheet}]({comp.datasheet})")
-            if meta_items:
-                md.append(f"* {' | '.join(meta_items)}")
+        md.append("| Designator | Value / MPN | Package | LCSC ID | Profile Type | Pin Connections (`Pin # (Name) -> Net`) | Peer Connections on Nets |")
+        md.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+        for comp in diodes_and_leds:
+            prof = parts_manager.find_profile(comp.lcsc_id or "", comp.value or "")
+            p_type = prof.part_type if (prof and prof.part_type) else comp.comp_type
+            val_str = comp.value or (prof.part_number if prof else "-")
+            pin_strs: List[str] = []
+            peer_strs: List[str] = []
+            for pin in sorted(comp.pins.values(), key=_sort_key_pin):
+                p_name = _resolve_pin_name(pin, prof)
+                net_name = pin.net or "NC"
+                pin_strs.append(f"Pin {pin.number} ({p_name}) -> `{net_name}`")
+                peers = _format_peer_connections(comp.ref_des, net_name, graph, max_items=4)
+                if peers != "-":
+                    peer_strs.append(f"`{net_name}`: {peers}")
+            md.append(
+                f"| {comp.ref_des} | {val_str} | {comp.package or '-'} | {comp.lcsc_id or '-'} | {p_type} | {'; '.join(pin_strs) or '-'} | {' / '.join(peer_strs) or '-'} |"
+            )
+    md.append("")
 
-            # Render automated check results
-            for c in checks:
-                md.append(f"* {c.badge} {c.message}")
+    # 2. Transistors & Switching FETs
+    md.append("## 2. Transistors & Switching FETs (Pin & Net Telemetry)")
+    if not transistors:
+        md.append("*No transistors or switching FETs identified.*")
+    else:
+        md.append("| Designator | Value / MPN | Package | LCSC ID | Profile Type | Pin Connections (`Pin # (Role) -> Net`) | Peer Connections per Pin Net |")
+        md.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+        for comp in transistors:
+            prof = parts_manager.find_profile(comp.lcsc_id or "", comp.value or "")
+            p_type = prof.part_type if (prof and prof.part_type) else comp.comp_type
+            val_str = comp.value or (prof.part_number if prof else "-")
+            pin_strs = []
+            peer_strs = []
+            for pin in sorted(comp.pins.values(), key=_sort_key_pin):
+                p_name = _resolve_pin_name(pin, prof)
+                net_name = pin.net or "NC"
+                pin_strs.append(f"Pin {pin.number} ({p_name}) -> `{net_name}`")
+                peers = _format_peer_connections(comp.ref_des, net_name, graph, max_items=5)
+                if peers != "-":
+                    peer_strs.append(f"Pin {pin.number} (`{net_name}`): {peers}")
+            md.append(
+                f"| {comp.ref_des} | {val_str} | {comp.package or '-'} | {comp.lcsc_id or '-'} | {p_type} | {'; '.join(pin_strs) or '-'} | {' / '.join(peer_strs) or '-'} |"
+            )
+    md.append("")
 
-            # Generate structured Pin Connection & Net Analysis Table
-            if comp and comp.pins:
-                md.append("")
-                md.append("| Pin | Name | Connected Net | Electrical Role | Capacitance to GND |")
-                md.append("| :--- | :--- | :--- | :--- | :--- |")
-                sorted_pins = sorted(comp.pins.values(), key=lambda p: (int(p.number) if p.number.isdigit() else 999, p.number))
-                for pin in sorted_pins:
-                    p_name = pin.name if (pin.name and pin.name != pin.number) else ""
-                    if not p_name and prof and prof.pin_map and str(pin.number) in prof.pin_map:
-                        p_name = str(prof.pin_map[str(pin.number)])
-                    if not p_name:
-                        p_name = "-"
+    # 3. Integrated Circuits, Regulators, Sensors & Peripherals
+    md.append("## 3. Integrated Circuits, Regulators & Peripherals")
+    if not ics:
+        md.append("*No discrete ICs, regulators, or peripherals identified.*")
+        md.append("")
+    else:
+        for comp in ics:
+            md.extend(_render_ic_block(comp, graph, parts_manager))
 
+    # 4. Microcontrollers & Crystal Oscillators
+    md.append("## 4. Microcontrollers & Clock Sources")
+    if not mcus and not crystals:
+        md.append("*No microcontrollers or crystal oscillators identified.*")
+        md.append("")
+    else:
+        for comp in mcus:
+            md.extend(_render_ic_block(comp, graph, parts_manager))
+
+        if crystals:
+            md.append("### Crystal / Oscillator Connections")
+            md.append("| Designator | Value / MPN | Package | LCSC ID | Pin Connections (`Pin # (Name) -> Net`) | Load Capacitors to GND | Peer Connections on Nets |")
+            md.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
+            for comp in crystals:
+                prof = parts_manager.find_profile(comp.lcsc_id or "", comp.value or "")
+                pin_strs = []
+                cap_strs = []
+                peer_strs = []
+                for pin in sorted(comp.pins.values(), key=_sort_key_pin):
+                    p_name = _resolve_pin_name(pin, prof)
                     net_name = pin.net or "NC"
-                    net_obj = graph.get_net(net_name) if pin.net else None
-                    p_name_up = p_name.upper()
-                    net_up = net_name.upper()
-
-                    if (net_obj and net_obj.is_ground) or p_name_up in ("GND", "VSS", "V-", "GROUND") or "GND" in net_up:
-                        role = "Ground"
-                    elif (net_obj and net_obj.is_power) or p_name_up in ("VCC", "VDD", "VIN", "VOUT", "V+", "VBAT", "VS") or any(p in net_up for p in ["3V3", "5V", "VCC", "VDD", "VS", "PWR", "LORAON", "PWRON", "PERVOLTAGE", "VIN"]):
-                        role = "Power"
-                    else:
-                        role = "Signal"
-
-                    caps = graph.find_capacitors_between(net_name, "GND") if pin.net else []
-                    cap_str = ", ".join([f"{c.ref_des} ({c.value})" for c in caps[:3]]) if caps else "-"
-                    if len(caps) > 3:
-                        cap_str += f", +{len(caps)-3} more"
-                    md.append(f"| {pin.number} | {p_name} | {net_name} | {role} | {cap_str} |")
+                    pin_strs.append(f"Pin {pin.number} ({p_name}) -> `{net_name}`")
+                    caps = _find_caps_to_ground(net_name, graph)
+                    if caps:
+                        cap_strs.append(f"`{net_name}`: " + ", ".join(f"{c.ref_des} ({c.value or '?'})" for c in caps))
+                    peers = _format_peer_connections(comp.ref_des, net_name, graph, max_items=4)
+                    if peers != "-":
+                        peer_strs.append(f"`{net_name}`: {peers}")
+                md.append(
+                    f"| {comp.ref_des} | {comp.value or '-'} | {comp.package or '-'} | {comp.lcsc_id or '-'} | {'; '.join(pin_strs) or '-'} | {'; '.join(cap_strs) or '-'} | {' / '.join(peer_strs) or '-'} |"
+                )
             md.append("")
 
-
-    # 4. Microcontroller & Bus Pin Mapping
-    md.append("## 4. Microcontrollers & Bus Pin Mapping")
-    if not mcu_results:
-        md.append("*No microcontrollers identified.*")
-    else:
-        for ref_des, checks in mcu_results.items():
-            comp = graph.get_component(ref_des)
-            val = comp.value if comp else ""
-            prof = parts_manager.find_profile(comp.lcsc_id or "", comp.value or "") if (parts_manager and comp) else None
-            if not val and prof:
-                val = prof.part_number
-            desc = get_component_functional_description(comp, prof)
-            desc_str = f" - {desc}" if desc else ""
-            md.append(f"### {ref_des}: {val}{desc_str}")
-            
-            meta_items = []
-            if comp and comp.package:
-                meta_items.append(f"**Package:** `{comp.package}`")
-            if comp and comp.lcsc_id:
-                meta_items.append(f"**LCSC ID:** `{comp.lcsc_id}`")
-            if comp and comp.datasheet:
-                meta_items.append(f"**Datasheet:** [{comp.datasheet}]({comp.datasheet})")
-            if meta_items:
-                md.append(f"* {' | '.join(meta_items)}")
-
-            # Group power & crystal checks
-            for c in checks:
-                md.append(f"* {c.badge} {c.message}")
-            md.append("")
-
-            # Bus crossovers table
-            buses = bus_results.get(ref_des, [])
-            if buses:
-                md.append("#### Bus Peripheral Pin Mapping")
-                md.append("| Bus | MCU Pin | Connected Net | Target Connection(s) | Pull-up / Protection | Status | Notes |")
-                md.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
-                for b in buses:
-                    b_type = b.details.get("bus_type", "BUS")
-                    mcu_p = b.details.get("mcu_pin", "-")
-                    net = b.details.get("net", "-")
-                    target = b.details.get("target", "-")
-                    prot = b.details.get("pullup_protection", "-")
-                    notes = b.message
-                    md.append(f"| {b_type} | {mcu_p} | {net} | {target} | {prot} | {b.badge} | {notes} |")
-                md.append("")
+    # 5. Connectors & Mechanical Interfaces
+    if connectors:
+        md.append("## 5. Connectors, Headers & Board Interfaces")
+        md.append("| Designator | Value / Description | Package | LCSC ID | Pin-to-Net Connections |")
+        md.append("| :--- | :--- | :--- | :--- | :--- |")
+        for comp in connectors:
+            pin_strs = [
+                f"Pin {p.number} -> `{p.net or 'NC'}`"
+                for p in sorted(comp.pins.values(), key=_sort_key_pin)
+            ]
+            md.append(
+                f"| {comp.ref_des} | {comp.value or '-'} | {comp.package or '-'} | {comp.lcsc_id or '-'} | {'; '.join(pin_strs) or '-'} |"
+            )
+        md.append("")
 
     return "\n".join(md)

@@ -1,0 +1,21 @@
+{
+  "lcsc_id": "C2681320",
+  "part_number": "TPS22917DBVR",
+  "part_type": "REGULATOR",
+  "package": "SOT-23-6",
+  "pin_map": {
+    "1": "VIN",
+    "2": "GND",
+    "3": "ON",
+    "4": "CT",
+    "5": "QOD",
+    "6": "VOUT"
+  },
+  "power_pins": [
+    {"pin": "1", "name": "VIN", "decoupling": "1uF"},
+    {"pin": "6", "name": "VOUT"}
+  ],
+  "ground_pins": ["2"],
+  "voltage_limits": {"vin_max": 5.5, "vout": 5.5},
+  "notes": ["2-A Ultra-Low Leakage Load Switch with Controlled Turn-on and Quick Output Discharge", "Active HIGH ON pin directly compatible with 3.3V logic up to 5.5V supply"]
+}

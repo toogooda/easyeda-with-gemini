@@ -1,0 +1,36 @@
+{
+  "lcsc_id": "C434726",
+  "part_number": "SP720ABTG",
+  "part_type": "TVS_ARRAY",
+  "package": "SOIC-16",
+  "pin_map": {
+    "1": "IN1",
+    "2": "IN2",
+    "3": "IN3",
+    "4": "IN4",
+    "5": "IN5",
+    "6": "IN6",
+    "7": "IN7",
+    "8": "V-",
+    "9": "IN8",
+    "10": "IN9",
+    "11": "IN10",
+    "12": "IN11",
+    "13": "IN12",
+    "14": "IN13",
+    "15": "IN14",
+    "16": "V+"
+  },
+  "power_pins": [
+    {"pin": "16", "name": "V+"}
+  ],
+  "ground_pins": ["8"],
+  "voltage_limits": {
+    "vin_max": 30.0
+  },
+  "notes": [
+    "14-Channel SCR/Diode Array for ESD and Transient Overvoltage Protection",
+    "Pin 8 (V-) must connect to ground / negative reference",
+    "Pin 16 (V+) must connect to positive supply clamp rail (up to 30V single-ended)"
+  ]
+}
