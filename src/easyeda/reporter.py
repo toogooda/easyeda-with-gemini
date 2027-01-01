@@ -368,8 +368,21 @@ def generate_schematic_report(graph: SchematicGraph, parts_manager: Optional[Par
                 ics.append(comp)
             continue
 
-    # Unprofiled Active Component Inventory (for JIT Part Profile Caching)
-    md.append("## 0. Active Component Profile Inventory")
+    # 0. Board-Level Design Notes (Read FIRST before BOM / part profiling)
+    md.append("## 0. Board Design Notes (From EasyEDA Pro Schematic)")
+    notes_text = (getattr(graph, "board_design_notes", "") or "").strip()
+    if notes_text:
+        md.append("```text")
+        md.append(notes_text)
+        md.append("```")
+    else:
+        md.append("*No board design notes recorded in schematic (no `DESIGN NOTES:` text block found).*")
+    md.append("")
+    md.append("---")
+    md.append("")
+
+    # 0.5 Unprofiled Active Component Inventory (for JIT Part Profile Caching)
+    md.append("## 0.5 Active Component Profile Inventory")
     if not unprofiled_active:
         md.append("All active components (`D*`, `Q*`, `U*`) with LCSC IDs have cached electrical profiles in `parts_cache/`.")
     else:

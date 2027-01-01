@@ -33,13 +33,20 @@ python -c "import pathlib; from src.easyeda.server import audit_schematic; r = a
    - **If `review_report.md` shows `**Nets:** 0` or `**PCB Geometry Captured:** No`:**
      1. **STOP immediately** (do NOT audit a `0`-net report and do NOT inspect source code).
      2. Reply to the user:
-        *"EasyEDA Pro's API only exposes the PCB netlist and pad coordinates when the **PCB tab** is the currently focused tab in the editor (while still exposing all schematic sheets in the background). Please click onto the **PCB tab** in EasyEDA Pro (or install the updated `v1.3.0` `.eext` extension which switches tabs automatically), then let me know to re-run the pull."*
+        *"EasyEDA Pro's API only exposes the PCB netlist and pad coordinates when the **PCB tab** is the currently focused tab in the editor (while still exposing all schematic sheets in the background). Please click onto the **PCB tab** in EasyEDA Pro (or install the updated `v1.4.0` `.eext` extension which switches tabs automatically and restores your active tab), then let me know to re-run the pull."*
+
+4. **Read `## 0. Board Design Notes` FIRST (Before Step 2 Profiling & BOM Analysis):**
+   - Always inspect `## 0. Board Design Notes (From EasyEDA Pro Schematic)` at the very top of `review_report.md` **before** profiling parts or auditing BOM values.
+   - Apply any documented **component substitutions** (such as an approved alternate part populated on a compatible footprint), intentional `NC` pins, power/current limits, or accepted layout trade-offs up front so you evaluate the **actually populated** parts and constraints rather than raising false mismatches.
+   - **If `## 0. Board Design Notes` is empty** (or lacks a brief summary of what the PCB does, how it is powered, and its operating environment/constraints), ask the user briefly before finalizing your critique:
+     *"Before I finalize the audit, could you briefly explain what this PCB is for, how it is powered, and any key operating constraints (e.g., enclosure/environment, external cable lengths, ultra-low-power/leakage budget)?"*
+     Once they answer, apply that context to your audit and offer to save it to the schematic's `DESIGN NOTES:` block (see Step 4).
 
 ---
 
 ## Step 2: Just-in-Time (JIT) Part Profile Caching (`parts_cache/<LCSC_ID>.json`)
 
-Inspect `## 0. Active Component Profile Inventory` in `review_report.md` to see if any active components lack a cached electrical profile in `C:\Projects\easyeda-with-gemini\parts_cache\<LCSC_ID>.json`.
+Inspect `## 0.5 Active Component Profile Inventory` in `review_report.md` to see if any active components lack a cached electrical profile in `C:\Projects\easyeda-with-gemini\parts_cache\<LCSC_ID>.json` (accounting for any populated part substitutions documented in `## 0. Board Design Notes`).
 
 ### Rules for JIT Profiling:
 1. **Only Profile Active Semiconductors & ICs:**
@@ -83,7 +90,7 @@ Inspect `## 0. Active Component Profile Inventory` in `review_report.md` to see 
 
 The Python telemetry engine is **strictly factual**—it extracts pin-to-net connectivity, passive values, peer net connections, and physical PCB pad-to-pad coordinates/distances in millimeters without making any automated pass/fail judgments.
 
-As the reviewing Hardware Engineer, you must evaluate every component in `review_report.md` against the following universal electrical engineering rules:
+As the reviewing Hardware Engineer, you must evaluate every component in `review_report.md` against the following universal electrical engineering rules, **always cross-checking `## 0. Board Design Notes` first** so documented intentional design decisions (approved substitutions, intentional `NC` pins, known supply current limits, or accepted layout priorities) are respected—while still flagging genuine electrical or physical contradictions if the actual wiring or datasheet conflicts with a note:
 
 ### 1. Diodes, LEDs & ESD/TVS Protection Devices
 - **Rectifier / Schottky / Flyback Diodes:** Verify Anode and Cathode connections relative to rail polarities. A diode intended for reverse-polarity protection in series with a positive rail must have its Anode on the input supply and Cathode on the protected load rail; a shunt/flyback diode across an inductive load or to ground must be reverse-biased during normal operation.
@@ -141,3 +148,11 @@ Rewrite `ARTIFACT_DIR/review_report.md` (using `write_to_file` with `Overwrite=t
    - Preserve the complete pinout connectivity tables and physical PCB decoupling proximity tables from the telemetry report, augmented with your engineering status badges (`🔴 FAIL`, `🟡 WARN`, `🟢 PASS`) and detailed technical analysis for each circuit block.
 3. **Concise Chat Summary:**
    - Point the user to the completed `review_report.md` artifact and highlight the critical schematic and PCB layout findings.
+4. **Offer to Persist New Design Context & Clarifications (`set_design_notes`):**
+   - Whenever the user provides board context (purpose, power architecture, environment/cable/leakage constraints) or clarifies intentional design choices during the review, offer to save them into the schematic's single board-level `DESIGN NOTES:` block in EasyEDA Pro.
+   - **Mandatory Confirmation Gate:** Always show the exact proposed `DESIGN NOTES:` text (and whether `mode` is `"append"`, `"replace"`, or `"clear"`) and wait for explicit user approval before writing.
+   - Upon explicit confirmation, execute the black-box command below (with `Cwd` set to `C:\Projects\easyeda-with-gemini`):
+     ```powershell
+     python -c "import json; from src.easyeda.server import set_design_notes; print(json.dumps(set_design_notes(notes='''YOUR_APPROVED_NOTES''', mode='append'), indent=2))"
+     ```
+   - Remind the user to press **`Ctrl+S`** in EasyEDA Pro to save the updated `DESIGN NOTES:` block into their `.epro` file (the tool never auto-saves, preserving EasyEDA's `Ctrl+Z` undo stack).

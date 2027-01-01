@@ -25,8 +25,126 @@ var edaEsbuildExportName = (() => {
 
   const ENDPOINT_URL = "http://127.0.0.1:8765/review?client=localhost";
   const POLL_URL = "http://127.0.0.1:8765/poll?client=localhost";
+  const COMMAND_RESULT_URL = "http://127.0.0.1:8765/command_result?client=localhost";
   const TIMER_ID = "antigravity_mcp_poll_timer";
+  const DESIGN_NOTES_REGEX = /^\s*DESIGN\s*NOTES?\s*:/i;
   let isPolling = false;
+  const handledCommandIds = new Set();
+
+  function markCommandHandled(cmdId) {
+    if (!cmdId) return;
+    handledCommandIds.add(cmdId);
+    if (handledCommandIds.size > 50) {
+      const oldest = handledCommandIds.values().next().value;
+      if (oldest !== undefined) handledCommandIds.delete(oldest);
+    }
+  }
+
+  async function postJson(url, payloadObj) {
+    const bodyString = JSON.stringify(payloadObj);
+    let resp = null;
+    if (typeof eda !== "undefined" && eda.sys_ClientUrl && typeof eda.sys_ClientUrl.request === "function") {
+      try {
+        resp = await eda.sys_ClientUrl.request(
+          url,
+          "POST",
+          bodyString,
+          { headers: { "Content-Type": "application/json" } }
+        );
+      } catch (e1) {}
+    }
+    if (!resp && typeof fetch === "function") {
+      try {
+        resp = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: bodyString
+        });
+      } catch (fetchErr) {}
+    }
+    return resp;
+  }
+
+  async function getCurrentActiveDocument() {
+    try {
+      if (typeof eda !== "undefined" && eda.dmt_SelectControl && typeof eda.dmt_SelectControl.getCurrentDocumentInfo === "function") {
+        const doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+        if (doc && (doc.uuid || doc.tabId)) {
+          return {
+            uuid: doc.uuid || "",
+            tabId: doc.tabId || "",
+            documentType: doc.documentType
+          };
+        }
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  async function openDocumentAndWait(docUuid, fallbackTabId) {
+    let tabId = fallbackTabId || "";
+    try {
+      if (docUuid && typeof eda !== "undefined" && eda.dmt_EditorControl && typeof eda.dmt_EditorControl.openDocument === "function") {
+        const opened = await eda.dmt_EditorControl.openDocument(docUuid);
+        if (opened) tabId = opened;
+      }
+      if (tabId && typeof eda !== "undefined" && eda.dmt_EditorControl && typeof eda.dmt_EditorControl.activateDocument === "function") {
+        try { await eda.dmt_EditorControl.activateDocument(tabId); } catch (eAct) {}
+      }
+      if (tabId && typeof eda !== "undefined" && eda.dmt_EditorControl && typeof eda.dmt_EditorControl.waitForDocumentReady === "function") {
+        try { await eda.dmt_EditorControl.waitForDocumentReady(tabId); } catch (eWait) {}
+      } else {
+        await new Promise((r) => setTimeout(r, 300));
+      }
+    } catch (e) {}
+    return tabId;
+  }
+
+  async function restoreActiveDocument(origDoc) {
+    if (!origDoc || (!origDoc.uuid && !origDoc.tabId)) return;
+    try {
+      const cur = await getCurrentActiveDocument();
+      if (cur && ((origDoc.uuid && cur.uuid === origDoc.uuid) || (origDoc.tabId && cur.tabId === origDoc.tabId))) {
+        return;
+      }
+      await openDocumentAndWait(origDoc.uuid, origDoc.tabId);
+    } catch (e) {}
+  }
+
+  function wrapLine(line, maxChars = 90) {
+    const trimmedRight = String(line || "").replace(/\s+$/, "");
+    if (trimmedRight.length <= maxChars) return [trimmedRight];
+    const words = trimmedRight.split(/\s+/);
+    const out = [];
+    let current = "";
+    for (const w of words) {
+      if (!current) {
+        current = w;
+      } else if (current.length + 1 + w.length <= maxChars) {
+        current += " " + w;
+      } else {
+        out.push(current);
+        current = w;
+      }
+    }
+    if (current) out.push(current);
+    return out;
+  }
+
+  function formatBoardDesignNotes(rawNotes, maxChars = 90) {
+    let body = String(rawNotes || "").replace(/\r\n/g, "\n").trim();
+    body = body.replace(DESIGN_NOTES_REGEX, "").trim();
+    if (!body) return "";
+    const wrappedLines = [];
+    for (const rawLine of body.split("\n")) {
+      if (!rawLine.trim()) {
+        wrappedLines.push("");
+      } else {
+        wrappedLines.push(...wrapLine(rawLine, maxChars));
+      }
+    }
+    return "DESIGN NOTES:\n" + wrappedLines.join("\n");
+  }
 
   function extractCompProps(c) {
     const des = typeof c.getState_Designator === "function" ? c.getState_Designator() : (c.designator || "");
@@ -95,6 +213,474 @@ var edaEsbuildExportName = (() => {
 
   let cachedPcbComponents = [];
   let cachedBomMeta = {};
+  let cachedBoardDesignNotes = "";
+  let cachedBoardDesignNoteBlocks = [];
+
+  async function getAllSchematicPages() {
+    const pages = [];
+    if (typeof eda === "undefined" || !eda.dmt_Schematic) return pages;
+
+    const addPage = (item, idx) => {
+      if (!item) return;
+      const uuid = (item && (item.uuid || item.pageUuid)) || (typeof item === "string" ? item : "");
+      const name = (item && (item.name || item.title || item.friendlyName)) || `Sheet${idx + 1}`;
+      if (uuid && !pages.some((p) => p.uuid === String(uuid))) {
+        pages.push({ uuid: String(uuid), name: String(name) });
+      }
+    };
+
+    try {
+      // 1. If a schematic sheet is currently focused, ONLY use that sheet and its sibling pages
+      if (typeof eda.dmt_Schematic.getCurrentSchematicPageInfo === "function") {
+        try {
+          const curPage = await eda.dmt_Schematic.getCurrentSchematicPageInfo();
+          if (curPage && (curPage.uuid || curPage.pageUuid)) {
+            addPage(curPage, 0);
+            const parentSchUuid = curPage.parentSchematicUuid || "";
+            if (typeof eda.dmt_Schematic.getCurrentSchematicInfo === "function") {
+              try {
+                const curSch = await eda.dmt_Schematic.getCurrentSchematicInfo();
+                if (curSch && Array.isArray(curSch.page)) {
+                  curSch.page.forEach((p, idx) => addPage(p, idx));
+                }
+              } catch (eCurSch) {}
+            }
+            if (pages.length === 1 && parentSchUuid && typeof eda.dmt_Schematic.getAllSchematicPagesInfo === "function") {
+              try {
+                const allInfo = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+                if (Array.isArray(allInfo)) {
+                  allInfo
+                    .filter((p) => p && p.parentSchematicUuid === parentSchUuid)
+                    .forEach((p, idx) => addPage(p, idx));
+                }
+              } catch (eSib) {}
+            }
+            if (pages.length > 0) return pages;
+          }
+        } catch (eCurPage) {}
+      }
+
+      // 2. If a PCB tab is currently focused, resolve ONLY its paired schematic via dmt_Board
+      if (eda.dmt_Pcb && typeof eda.dmt_Pcb.getCurrentPcbInfo === "function") {
+        try {
+          const curPcb = await eda.dmt_Pcb.getCurrentPcbInfo();
+          if (curPcb && eda.dmt_Board && typeof eda.dmt_Board.getAllBoardsInfo === "function") {
+            const boards = await eda.dmt_Board.getAllBoardsInfo();
+            if (Array.isArray(boards)) {
+              const matchedBoard = boards.find((b) => {
+                if (!b) return false;
+                const bPcbUuid = b.pcb && (b.pcb.uuid || b.pcb);
+                return (curPcb.uuid && bPcbUuid === curPcb.uuid) ||
+                  (curPcb.parentBoardName && b.name === curPcb.parentBoardName);
+              });
+              const pairedSchUuid = matchedBoard && matchedBoard.schematic && (matchedBoard.schematic.uuid || matchedBoard.schematic);
+              if (pairedSchUuid && typeof eda.dmt_Schematic.getSchematicInfo === "function") {
+                const schInfo = await eda.dmt_Schematic.getSchematicInfo(pairedSchUuid);
+                if (schInfo && Array.isArray(schInfo.page)) {
+                  schInfo.page.forEach((p, idx) => addPage(p, idx));
+                  if (pages.length > 0) return pages;
+                }
+              }
+              if (pairedSchUuid && typeof eda.dmt_Schematic.getAllSchematicPagesInfo === "function") {
+                const allInfo = await eda.dmt_Schematic.getAllSchematicPagesInfo();
+                if (Array.isArray(allInfo)) {
+                  allInfo
+                    .filter((p) => p && p.parentSchematicUuid === pairedSchUuid)
+                    .forEach((p, idx) => addPage(p, idx));
+                  if (pages.length > 0) return pages;
+                }
+              }
+            }
+          }
+        } catch (ePcbMatch) {}
+      }
+
+      // 3. Fallback to current schematic info if available
+      if (typeof eda.dmt_Schematic.getCurrentSchematicInfo === "function") {
+        try {
+          const curSch = await eda.dmt_Schematic.getCurrentSchematicInfo();
+          if (curSch && Array.isArray(curSch.page)) {
+            curSch.page.forEach((p, idx) => addPage(p, idx));
+            if (pages.length > 0) return pages;
+          }
+        } catch (eFallbackSch) {}
+      }
+    } catch (e) {}
+    return pages;
+  }
+
+  async function readDesignNotesOnActiveSheet(sheetName) {
+    const found = [];
+    if (typeof eda === "undefined" || !eda.sch_PrimitiveText || typeof eda.sch_PrimitiveText.getAll !== "function") {
+      return found;
+    }
+    try {
+      const texts = await eda.sch_PrimitiveText.getAll();
+      if (Array.isArray(texts)) {
+        for (const t of texts) {
+          const content = typeof t.getState_Content === "function" ? t.getState_Content() : (t.content || "");
+          const textStr = String(content || "").trim();
+          if (textStr && DESIGN_NOTES_REGEX.test(textStr)) {
+            const primId = typeof t.getState_PrimitiveId === "function" ? t.getState_PrimitiveId() : (t.primitiveId || "");
+            found.push({
+              sheet: sheetName || "Sheet1",
+              primitive_id: String(primId || ""),
+              content: textStr
+            });
+          }
+        }
+      }
+    } catch (e) {}
+    return found;
+  }
+
+  async function extractBoardDesignNotes(schOpen, diag) {
+    if (!schOpen) {
+      return {
+        boardDesignNotes: cachedBoardDesignNotes,
+        blocks: cachedBoardDesignNoteBlocks
+      };
+    }
+    const blocks = [];
+    try {
+      const pages = await getAllSchematicPages();
+      let activeSheetName = pages.length > 0 ? pages[0].name : "Sheet1";
+      const curDoc = await getCurrentActiveDocument();
+      if (curDoc && curDoc.uuid) {
+        const matched = pages.find((p) => p.uuid === curDoc.uuid);
+        if (matched) activeSheetName = matched.name;
+      }
+      const activeBlocks = await readDesignNotesOnActiveSheet(activeSheetName);
+      blocks.push(...activeBlocks);
+
+      if (blocks.length === 0 && pages.length > 1) {
+        for (const page of pages) {
+          if (curDoc && curDoc.uuid === page.uuid) continue;
+          await openDocumentAndWait(page.uuid, "");
+          const sheetBlocks = await readDesignNotesOnActiveSheet(page.name);
+          blocks.push(...sheetBlocks);
+        }
+      }
+    } catch (e) {
+      if (diag) diag.notes_read_err = String(e && e.message ? e.message : e);
+    }
+
+    const combined = blocks.map((b) => b.content).join("\n\n").trim();
+    cachedBoardDesignNotes = combined;
+    cachedBoardDesignNoteBlocks = blocks;
+    return {
+      boardDesignNotes: combined,
+      blocks
+    };
+  }
+
+  async function computeSafeNotesPosition(formattedText = "") {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    const includePoint = (xVal, yVal) => {
+      if (xVal === null || xVal === undefined || xVal === "" || yVal === null || yVal === undefined || yVal === "") {
+        return;
+      }
+      const x = Number(xVal);
+      const y = Number(yVal);
+      if (Number.isFinite(x) && Number.isFinite(y) && !(x === 0 && y === 0)) {
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+      }
+    };
+    try {
+      if (typeof eda !== "undefined" && eda.sch_PrimitiveComponent && typeof eda.sch_PrimitiveComponent.getAll === "function") {
+        const comps = await eda.sch_PrimitiveComponent.getAll();
+        if (Array.isArray(comps)) {
+          for (const c of comps) {
+            const x = typeof c.getState_X === "function" ? c.getState_X() : c.x;
+            const y = typeof c.getState_Y === "function" ? c.getState_Y() : c.y;
+            includePoint(x, y);
+          }
+        }
+      }
+    } catch (e1) {}
+    try {
+      if (typeof eda !== "undefined" && eda.sch_PrimitiveWire && typeof eda.sch_PrimitiveWire.getAll === "function") {
+        const wires = await eda.sch_PrimitiveWire.getAll();
+        if (Array.isArray(wires)) {
+          for (const w of wires) {
+            const line = typeof w.getState_Line === "function" ? w.getState_Line() : (w.line || []);
+            if (Array.isArray(line)) {
+              if (Array.isArray(line[0])) {
+                for (const pt of line) {
+                  if (Array.isArray(pt) && pt.length >= 2) includePoint(pt[0], pt[1]);
+                }
+              } else {
+                for (let i = 0; i + 1 < line.length; i += 2) {
+                  includePoint(line[i], line[i + 1]);
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch (e2) {}
+
+    // EasyEDA Pro sch_PrimitiveText anchors (x, y) at the BOTTOM-LEFT and grows UPWARD (+Y).
+    // Place the entire text block cleanly BELOW the bottom sheet border (y = 0) and lowest circuit element.
+    const lineCount = Math.max(1, String(formattedText || "").split("\n").length);
+    const estHeight = Math.max(120, lineCount * 22);
+    const baseBottomY = Number.isFinite(minY) ? Math.min(0, minY) : 0;
+    const safeX = Number.isFinite(minX) ? Math.max(0, Math.round(minX)) : 40;
+    const safeY = Math.round(baseBottomY - estHeight - 100);
+    return { x: safeX, y: safeY };
+  }
+
+  async function executeSetDesignNotes(cmd) {
+    const cmdId = String((cmd && cmd.id) || "");
+    const mode = String((cmd && cmd.mode) || "replace").trim().toLowerCase();
+    const incomingNotes = String((cmd && cmd.notes) || "").trim();
+    const origDoc = await getCurrentActiveDocument();
+
+    let resultObj = {
+      id: cmdId,
+      ok: false,
+      mode: mode,
+      sheet: "",
+      created: false,
+      design_notes: "",
+      error: ""
+    };
+
+    try {
+      if (typeof eda === "undefined" || !eda.sch_PrimitiveText) {
+        throw new Error("EasyEDA Pro sch_PrimitiveText API is unavailable.");
+      }
+
+      const pages = await getAllSchematicPages();
+      const foundList = [];
+
+      // Check if we are already focused on a schematic sheet (avoid ANY openDocument calls on single-sheet schematics)
+      let curSchPage = null;
+      if (eda.dmt_Schematic && typeof eda.dmt_Schematic.getCurrentSchematicPageInfo === "function") {
+        try {
+          curSchPage = await eda.dmt_Schematic.getCurrentSchematicPageInfo();
+        } catch (eCurP) {}
+      }
+      const curSchPageUuid = curSchPage && (curSchPage.uuid || curSchPage.pageUuid) ? String(curSchPage.uuid || curSchPage.pageUuid) : "";
+      const curSchPageName = curSchPage && (curSchPage.name || curSchPage.title) ? String(curSchPage.name || curSchPage.title) : "";
+
+      const orderedPages = [];
+      if (curSchPageUuid) {
+        const curEntry = pages.find((p) => p.uuid === curSchPageUuid) || { uuid: curSchPageUuid, name: curSchPageName || "Sheet1" };
+        orderedPages.push(curEntry);
+      }
+      for (const p of pages) {
+        if (!orderedPages.some((o) => o.uuid === p.uuid)) {
+          orderedPages.push(p);
+        }
+      }
+
+      if (curSchPageUuid && orderedPages.length <= 1) {
+        // Already on the only schematic sheet of this board: read directly without calling openDocument
+        const activeFound = await readDesignNotesOnActiveSheet(curSchPageName || "Sheet1");
+        for (const blk of activeFound) {
+          foundList.push({ ...blk, pageUuid: curSchPageUuid });
+        }
+      } else if (orderedPages.length === 0) {
+        const activeFound = await readDesignNotesOnActiveSheet(curSchPageName || "Sheet1");
+        for (const blk of activeFound) {
+          foundList.push({ ...blk, pageUuid: curSchPageUuid });
+        }
+      } else {
+        for (let i = 0; i < orderedPages.length; i++) {
+          const page = orderedPages[i];
+          const isAlreadyActive = (i === 0 && curSchPageUuid && page.uuid === curSchPageUuid);
+          if (!isAlreadyActive) {
+            await openDocumentAndWait(page.uuid, "");
+          }
+          const sheetBlocks = await readDesignNotesOnActiveSheet(page.name);
+          for (const blk of sheetBlocks) {
+            foundList.push({ ...blk, pageUuid: page.uuid });
+          }
+        }
+      }
+
+      const foundInfo = foundList.length > 0 ? foundList[0] : null;
+      const deletePrimitiveOnPage = async (blk) => {
+        if (!blk || !blk.primitive_id) return;
+        if (blk.pageUuid) {
+          const nowDoc = await getCurrentActiveDocument();
+          if (!nowDoc || nowDoc.uuid !== blk.pageUuid) {
+            await openDocumentAndWait(blk.pageUuid, "");
+          }
+        }
+        let deleted = false;
+        if (typeof eda.sch_PrimitiveText.delete === "function") {
+          try {
+            await eda.sch_PrimitiveText.delete([blk.primitive_id]);
+            deleted = true;
+          } catch (delErr) {}
+        }
+        if (!deleted) {
+          const texts = await eda.sch_PrimitiveText.getAll();
+          const target = Array.isArray(texts)
+            ? texts.find((t) => (typeof t.getState_PrimitiveId === "function" ? t.getState_PrimitiveId() : t.primitiveId) === blk.primitive_id)
+            : null;
+          if (target && typeof target.toAsync === "function") {
+            const asyncT = target.toAsync();
+            asyncT.setState_Content("");
+            await asyncT.done();
+          }
+        }
+      };
+
+      if (mode === "clear" || (mode === "replace" && !incomingNotes)) {
+        for (const blk of foundList) {
+          await deletePrimitiveOnPage(blk);
+        }
+        cachedBoardDesignNotes = "";
+        cachedBoardDesignNoteBlocks = [];
+        resultObj = {
+          id: cmdId,
+          ok: true,
+          mode: "clear",
+          sheet: foundInfo ? foundInfo.sheet : (pages[0] ? pages[0].name : "Sheet1"),
+          created: false,
+          design_notes: ""
+        };
+      } else {
+        let combinedRaw = incomingNotes;
+        if (mode === "append" && foundInfo && foundInfo.content) {
+          const existingBody = foundInfo.content.replace(DESIGN_NOTES_REGEX, "").trim();
+          const newBody = incomingNotes.replace(DESIGN_NOTES_REGEX, "").trim();
+          if (existingBody && existingBody.includes(newBody)) {
+            combinedRaw = existingBody;
+          } else if (existingBody) {
+            combinedRaw = existingBody + "\n" + newBody;
+          } else {
+            combinedRaw = newBody;
+          }
+        }
+
+        const formattedText = formatBoardDesignNotes(combinedRaw, 90);
+        if (!formattedText) {
+          throw new Error("Formatted design notes text is empty.");
+        }
+
+        if (foundInfo && foundInfo.primitive_id) {
+          // Clean up any duplicate DESIGN NOTES blocks if more than one existed
+          for (let dupIdx = 1; dupIdx < foundList.length; dupIdx++) {
+            await deletePrimitiveOnPage(foundList[dupIdx]);
+          }
+          if (foundInfo.pageUuid) {
+            const nowDoc = await getCurrentActiveDocument();
+            if (!nowDoc || nowDoc.uuid !== foundInfo.pageUuid) {
+              await openDocumentAndWait(foundInfo.pageUuid, "");
+            }
+          }
+          let targetPrim = null;
+          if (typeof eda.sch_PrimitiveText.get === "function") {
+            try {
+              const res = await eda.sch_PrimitiveText.get(foundInfo.primitive_id);
+              targetPrim = Array.isArray(res) ? res[0] : res;
+            } catch (eGet) {}
+          }
+          if (!targetPrim && typeof eda.sch_PrimitiveText.getAll === "function") {
+            const allT = await eda.sch_PrimitiveText.getAll();
+            if (Array.isArray(allT)) {
+              targetPrim = allT.find((t) => (typeof t.getState_PrimitiveId === "function" ? t.getState_PrimitiveId() : t.primitiveId) === foundInfo.primitive_id) || null;
+            }
+          }
+          if (!targetPrim || typeof targetPrim.toAsync !== "function") {
+            throw new Error("Could not acquire editable handle for existing DESIGN NOTES text block.");
+          }
+          const asyncText = targetPrim.toAsync();
+          asyncText.setState_Content(formattedText);
+          await asyncText.done();
+
+          cachedBoardDesignNotes = formattedText;
+          cachedBoardDesignNoteBlocks = [{
+            sheet: foundInfo.sheet,
+            primitive_id: foundInfo.primitive_id,
+            content: formattedText
+          }];
+          resultObj = {
+            id: cmdId,
+            ok: true,
+            mode: mode,
+            sheet: foundInfo.sheet,
+            created: false,
+            design_notes: formattedText
+          };
+        } else {
+          // First-time creation on active schematic sheet outside component/wire bounding box
+          const targetPage = orderedPages[0] || pages[0] || null;
+          if (targetPage && !(curSchPageUuid && targetPage.uuid === curSchPageUuid && orderedPages.length <= 1)) {
+            let activePageUuid = "";
+            if (eda.dmt_Schematic && typeof eda.dmt_Schematic.getCurrentSchematicPageInfo === "function") {
+              try {
+                const nowSch = await eda.dmt_Schematic.getCurrentSchematicPageInfo();
+                activePageUuid = nowSch && (nowSch.uuid || nowSch.pageUuid) ? String(nowSch.uuid || nowSch.pageUuid) : "";
+              } catch (eNow) {}
+            }
+            if (!activePageUuid || activePageUuid !== targetPage.uuid) {
+              await openDocumentAndWait(targetPage.uuid, "");
+            }
+          }
+          const pos = await computeSafeNotesPosition(formattedText);
+          const createdText = await eda.sch_PrimitiveText.create(
+            pos.x,
+            pos.y,
+            formattedText,
+            0,
+            "#0066CC",
+            null,
+            12,
+            false,
+            false,
+            false
+          );
+          if (!createdText) {
+            throw new Error("eda.sch_PrimitiveText.create() returned empty result.");
+          }
+          try {
+            if (typeof createdText.toAsync === "function") {
+              const styled = createdText.toAsync();
+              if (typeof styled.setState_TextColor === "function") styled.setState_TextColor("#0066CC");
+              if (typeof styled.setState_FontSize === "function") styled.setState_FontSize(12);
+              await styled.done();
+            }
+          } catch (styleErr) {}
+          const createdId = typeof createdText.getState_PrimitiveId === "function" ? createdText.getState_PrimitiveId() : "";
+          const sheetName = targetPage ? targetPage.name : "Sheet1";
+          cachedBoardDesignNotes = formattedText;
+          cachedBoardDesignNoteBlocks = [{
+            sheet: sheetName,
+            primitive_id: String(createdId || ""),
+            content: formattedText
+          }];
+          resultObj = {
+            id: cmdId,
+            ok: true,
+            mode: mode,
+            sheet: sheetName,
+            created: true,
+            position: pos,
+            design_notes: formattedText
+          };
+        }
+      }
+    } catch (err) {
+      resultObj.ok = false;
+      resultObj.error = String(err && err.message ? err.message : err);
+    } finally {
+      await restoreActiveDocument(origDoc);
+    }
+
+    await postJson(COMMAND_RESULT_URL, resultObj);
+    return resultObj.ok;
+  }
 
   async function extractWireNetMap() {
     const wirePointNets = {};
@@ -498,18 +1084,23 @@ var edaEsbuildExportName = (() => {
     return "Active_EasyEDA_Project";
   }
 
-  async function captureAndSendSchematic() {
+  async function captureAndSendSchematic(commandId = "") {
+    const origDoc = await getCurrentActiveDocument();
     try {
-      const diag = { ext_version: "1.3.2" };
+      const diag = { ext_version: "1.4.4" };
       const projectName = await getActiveProjectName();
       const { bomMeta, schOpen } = await extractComponentMetadata(diag);
+      const { boardDesignNotes, blocks } = await extractBoardDesignNotes(schOpen, diag);
       const pcbData = await extractPcbGeometry(bomMeta, diag);
 
       let payload = null;
-      if (Object.keys(bomMeta).length > 0 || (pcbData.components && pcbData.components.length > 0)) {
+      if (Object.keys(bomMeta).length > 0 || (pcbData.components && pcbData.components.length > 0) || boardDesignNotes) {
         payload = {
           project_name: projectName,
+          command_id: String(commandId || ""),
           bridge_diag: diag,
+          board_design_notes: boardDesignNotes,
+          board_design_note_blocks: blocks,
           sch_open: schOpen,
           pcb_open: pcbData.pcb_open,
           pcb_components: pcbData.components,
@@ -532,31 +1123,12 @@ var edaEsbuildExportName = (() => {
         return false;
       }
 
-      const bodyString = JSON.stringify(payload);
-      let resp = null;
-      if (typeof eda !== "undefined" && eda.sys_ClientUrl && typeof eda.sys_ClientUrl.request === "function") {
-        try {
-          resp = await eda.sys_ClientUrl.request(
-            ENDPOINT_URL,
-            "POST",
-            bodyString,
-            { headers: { "Content-Type": "application/json" } }
-          );
-        } catch (e1) {}
-      }
-      if (!resp && typeof fetch === "function") {
-        try {
-          resp = await fetch(ENDPOINT_URL, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: bodyString
-          });
-        } catch (fetchErr) {}
-      }
-
+      await postJson(ENDPOINT_URL, payload);
       return true;
     } catch (err) {
       return false;
+    } finally {
+      await restoreActiveDocument(origDoc);
     }
   }
 
@@ -565,7 +1137,7 @@ var edaEsbuildExportName = (() => {
 
   async function pollMcpServer() {
     const now = Date.now();
-    if (isPolling && now - pollStartTime < 5000) return;
+    if (isPolling && now - pollStartTime < 30000) return;
     isPolling = true;
     pollStartTime = now;
     try {
@@ -594,9 +1166,22 @@ var edaEsbuildExportName = (() => {
             try { data = JSON.parse(data); } catch (e) {}
           }
         }
-        if (data && (data.command === "pull_schematic" || (typeof data === "string" && data.indexOf("pull_schematic") !== -1))) {
-          await captureAndSendSchematic();
-          startMcpPullBridge();
+        if (data && typeof data === "object") {
+          const cmd = data.command;
+          const cmdId = String(data.id || "");
+          if (cmd && cmd !== "idle") {
+            if (cmdId && handledCommandIds.has(cmdId)) {
+              return;
+            }
+            if (cmdId) markCommandHandled(cmdId);
+            if (cmd === "set_design_notes") {
+              await executeSetDesignNotes(data);
+              startMcpPullBridge();
+            } else if (cmd === "pull_schematic") {
+              await captureAndSendSchematic(cmdId);
+              startMcpPullBridge();
+            }
+          }
         }
       }
     } catch (e) {
@@ -618,8 +1203,17 @@ var edaEsbuildExportName = (() => {
       }
     } catch (e) {}
     try {
-      if (typeof setInterval === "function" && !fallbackIntervalId) {
+      if (typeof setInterval === "function") {
+        if (typeof globalThis !== "undefined" && globalThis.__antigravityFallbackInterval) {
+          try { clearInterval(globalThis.__antigravityFallbackInterval); } catch (eClear) {}
+        }
+        if (fallbackIntervalId) {
+          try { clearInterval(fallbackIntervalId); } catch (eClear2) {}
+        }
         fallbackIntervalId = setInterval(pollMcpServer, 800);
+        if (typeof globalThis !== "undefined") {
+          globalThis.__antigravityFallbackInterval = fallbackIntervalId;
+        }
       }
     } catch (e2) {}
   }
