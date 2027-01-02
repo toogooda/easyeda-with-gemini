@@ -71,11 +71,26 @@ def parse_schematic_json(source: Union[str, Path, dict]) -> SchematicGraph:
     else:
         data = source
 
+    raw_notes = data.get("board_design_notes", "")
+    if isinstance(raw_notes, list):
+        note_parts = []
+        for item in raw_notes:
+            if isinstance(item, dict):
+                txt = str(item.get("content") or item.get("text") or "").strip()
+            else:
+                txt = str(item or "").strip()
+            if txt:
+                note_parts.append(txt)
+        board_notes = "\n\n".join(note_parts)
+    else:
+        board_notes = str(raw_notes or "").strip()
+
     src_path = str(source) if isinstance(source, (str, Path)) and Path(str(source)).exists() else ""
     graph = SchematicGraph(
         project_name=data.get("project_name", "Untitled"),
         version=data.get("version", "1.0"),
-        source_path=src_path
+        source_path=src_path,
+        board_design_notes=board_notes,
     )
 
     for comp_data in data.get("components", []):

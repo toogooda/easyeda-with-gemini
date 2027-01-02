@@ -201,6 +201,7 @@ class SchematicGraph:
     bom_path: str = ""
     sch_open: bool = False
     pcb_open: bool = False
+    board_design_notes: str = ""
     components: Dict[str, Component] = field(default_factory=dict)
     pcb_components: Dict[str, PcbComponent] = field(default_factory=dict)
     nets: Dict[str, Net] = field(default_factory=dict)

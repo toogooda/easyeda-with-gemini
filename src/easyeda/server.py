@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 import urllib.request
+import uuid
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -45,10 +46,39 @@ def archive_stale_payload() -> None:
 
 
 _PULL_LOCK = threading.Lock()
-_PULL_REQUESTED: bool = False
-_PULL_COMPLETED_EVENT = threading.Event()
+_ACTIVE_PULL_CMD: Optional[Dict[str, Any]] = None
+_PENDING_COMMANDS: Dict[str, Dict[str, Any]] = {}
 _LAST_POLL_TIME: float = 0.0
 _ACTIVE_SERVER_PORT: Optional[int] = None
+
+
+def _evict_expired_locked() -> None:
+    """Evicts expired pull and write commands. Caller must hold _PULL_LOCK."""
+    global _ACTIVE_PULL_CMD
+    now = time.monotonic()
+    if _ACTIVE_PULL_CMD is not None and now > _ACTIVE_PULL_CMD["deadline"]:
+        _ACTIVE_PULL_CMD = None
+    expired_ids = [
+        cid for cid, entry in _PENDING_COMMANDS.items()
+        if now > entry["deadline"]
+    ]
+    for cid in expired_ids:
+        _PENDING_COMMANDS.pop(cid, None)
+
+
+def _extract_board_notes_from_dict(data: Dict[str, Any]) -> str:
+    raw_notes = data.get("board_design_notes", "")
+    if isinstance(raw_notes, list):
+        parts = []
+        for item in raw_notes:
+            if isinstance(item, dict):
+                txt = str(item.get("content") or item.get("text") or "").strip()
+            else:
+                txt = str(item or "").strip()
+            if txt:
+                parts.append(txt)
+        return "\n\n".join(parts)
+    return str(raw_notes or "").strip()
 
 
 def _build_graph_from_payload(raw_text: str) -> SchematicGraph:
@@ -75,6 +105,8 @@ def _build_graph_from_payload(raw_text: str) -> SchematicGraph:
             graph.source_path = "EasyEDA Pro Live Bridge (JSON Payload)"
 
         if isinstance(data, dict):
+            if "board_design_notes" in data and not graph.board_design_notes:
+                graph.board_design_notes = _extract_board_notes_from_dict(data)
             if "bom_data" in data and isinstance(data["bom_data"], dict):
                 merge_bom_into_graph(graph, data["bom_data"])
                 graph.bom_path = "Live Session BOM"
@@ -200,17 +232,65 @@ def reevaluate_live_report(pm: Optional[PartsManager] = None) -> Optional[str]:
 
 
 
-def _wait_for_in_process_pull(timeout: float = 8.0) -> bool:
-    """Flags a pull request for the polling EasyEDA Pro extension and waits for /review."""
-    global _PULL_REQUESTED
+def _wait_for_in_process_pull(timeout: float = 12.0) -> bool:
+    """Queues a uniquely identified pull command with TTL and unconditionally clears it on exit."""
+    global _ACTIVE_PULL_CMD
+    cmd_id = f"pull_{uuid.uuid4().hex[:12]}"
+    ev = threading.Event()
+    deadline = time.monotonic() + max(0.1, float(timeout))
     with _PULL_LOCK:
-        _PULL_COMPLETED_EVENT.clear()
-        _PULL_REQUESTED = True
-    completed = _PULL_COMPLETED_EVENT.wait(timeout=timeout)
+        _evict_expired_locked()
+        _ACTIVE_PULL_CMD = {
+            "id": cmd_id,
+            "deadline": deadline,
+            "dispatched_until": 0.0,
+            "event": ev,
+        }
+    try:
+        return ev.wait(timeout=timeout)
+    finally:
+        with _PULL_LOCK:
+            if _ACTIVE_PULL_CMD is not None and _ACTIVE_PULL_CMD["id"] == cmd_id:
+                _ACTIVE_PULL_CMD = None
+
+
+def _wait_for_in_process_command(
+    command_name: str,
+    payload: Dict[str, Any],
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    """Queues a uniquely identified write command with TTL and single-dispatch guarantee."""
+    cmd_id = f"cmd_{uuid.uuid4().hex[:12]}"
+    ev = threading.Event()
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    entry: Dict[str, Any] = {
+        "id": cmd_id,
+        "command": command_name,
+        "payload": payload,
+        "deadline": deadline,
+        "dispatched": False,
+        "event": ev,
+        "result": None,
+    }
     with _PULL_LOCK:
-        if completed or _LAST_LIVE_GRAPH is not None:
-            _PULL_REQUESTED = False
-    return completed
+        _evict_expired_locked()
+        _PENDING_COMMANDS[cmd_id] = entry
+    try:
+        completed = ev.wait(timeout=timeout)
+    finally:
+        with _PULL_LOCK:
+            popped = _PENDING_COMMANDS.pop(cmd_id, None) or entry
+
+    if completed and isinstance(popped.get("result"), dict):
+        return popped["result"]
+    return {
+        "ok": False,
+        "id": cmd_id,
+        "error": (
+            "Timed out waiting for EasyEDA Pro extension to execute command. "
+            "Make sure EasyEDA Pro is open with the Antigravity Reviewer v1.4.0+ extension enabled."
+        ),
+    }
 
 
 def ensure_live_receiver_daemon(port: int = 8765) -> bool:
@@ -296,6 +376,12 @@ def _merge_with_previous_payload(new_raw: str) -> str:
             new_data["pcb_open"] = True
             new_data["pcb_components"] = prev_data["pcb_components"]
 
+        # If Schematic tab was not read on this pull, preserve previously captured board_design_notes
+        if not new_data.get("sch_open") and not new_data.get("board_design_notes") and prev_data.get("board_design_notes"):
+            new_data["board_design_notes"] = prev_data["board_design_notes"]
+            if prev_data.get("board_design_note_blocks"):
+                new_data["board_design_note_blocks"] = prev_data["board_design_note_blocks"]
+
         # Always preserve previously captured schematic coordinates and pin names if missing on a component
         prev_bom = prev_data.get("bom_data", {}) if isinstance(prev_data.get("bom_data"), dict) else {}
         prev_comps = {
@@ -360,19 +446,39 @@ class EasyEDALiveHandler(BaseHTTPRequestHandler):
         return ""
 
     def do_GET(self):
-        global _PULL_REQUESTED, _LAST_POLL_TIME
+        global _LAST_POLL_TIME
         if self.path.startswith("/poll"):
             _LAST_POLL_TIME = time.time()
             with _PULL_LOCK:
-                should_pull = _PULL_REQUESTED
+                _evict_expired_locked()
+                now_mono = time.monotonic()
+                undispatched_cmd = next(
+                    (e for e in _PENDING_COMMANDS.values() if not e.get("dispatched")),
+                    None,
+                )
+                if undispatched_cmd is not None:
+                    undispatched_cmd["dispatched"] = True
+                    resp_obj: Dict[str, Any] = {
+                        "command": undispatched_cmd["command"],
+                        "id": undispatched_cmd["id"],
+                    }
+                    if isinstance(undispatched_cmd.get("payload"), dict):
+                        resp_obj.update(undispatched_cmd["payload"])
+                elif _ACTIVE_PULL_CMD is not None and now_mono >= _ACTIVE_PULL_CMD.get("dispatched_until", 0.0):
+                    _ACTIVE_PULL_CMD["dispatched_until"] = now_mono + 4.0
+                    resp_obj = {
+                        "command": "pull_schematic",
+                        "id": _ACTIVE_PULL_CMD["id"],
+                    }
+                else:
+                    resp_obj = {"command": "idle"}
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
-            cmd = "pull_schematic" if should_pull else "idle"
-            self.wfile.write(json.dumps({"command": cmd}).encode("utf-8"))
+            self.wfile.write(json.dumps(resp_obj).encode("utf-8"))
         elif self.path.startswith("/trigger_pull"):
-            wait_sec = 8.0
+            wait_sec = 12.0
             if "timeout=" in self.path:
                 try:
                     m = re.search(r"timeout=([0-9.]+)", self.path)
@@ -396,16 +502,28 @@ class EasyEDALiveHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
-        global _LAST_LIVE_GRAPH, _LAST_LIVE_REPORT, _PULL_REQUESTED
+        global _LAST_LIVE_GRAPH, _LAST_LIVE_REPORT, _ACTIVE_PULL_CMD
         if self.path.startswith("/review"):
             post_data = self._read_body()
             try:
                 stripped = post_data.strip()
                 if not stripped:
                     raise ValueError("Received empty schematic payload from client")
+                command_id = None
+                try:
+                    raw_obj = json.loads(stripped)
+                    if isinstance(raw_obj, dict):
+                        command_id = raw_obj.get("command_id")
+                except Exception:
+                    pass
                 merged_payload = _merge_with_previous_payload(stripped)
                 graph = _build_graph_from_payload(merged_payload)
-                has_full_data = bool(graph.nets or graph.pcb_components or '"bridge_diag"' in stripped)
+                has_full_data = bool(
+                    graph.nets
+                    or graph.pcb_components
+                    or '"bridge_diag"' in stripped
+                    or command_id
+                )
                 if has_full_data or _LAST_LIVE_GRAPH is None:
                     try:
                         _CACHE_PAYLOAD_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -420,8 +538,10 @@ class EasyEDALiveHandler(BaseHTTPRequestHandler):
 
                 if has_full_data:
                     with _PULL_LOCK:
-                        _PULL_REQUESTED = False
-                    _PULL_COMPLETED_EVENT.set()
+                        active = _ACTIVE_PULL_CMD
+                        if active is not None and (not command_id or active["id"] == command_id):
+                            _ACTIVE_PULL_CMD = None
+                            active["event"].set()
 
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -440,6 +560,52 @@ class EasyEDALiveHandler(BaseHTTPRequestHandler):
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 self.wfile.write(json.dumps({"status": "error", "message": str(e)}).encode("utf-8"))
+        elif self.path.startswith("/command_result"):
+            post_data = self._read_body()
+            try:
+                res_obj = json.loads(post_data.strip() or "{}")
+                if not isinstance(res_obj, dict):
+                    raise ValueError("Invalid command_result JSON payload")
+                cmd_id = str(res_obj.get("id") or "")
+                if res_obj.get("ok") and "design_notes" in res_obj:
+                    _patch_cached_board_design_notes(str(res_obj.get("design_notes") or ""))
+                with _PULL_LOCK:
+                    entry = _PENDING_COMMANDS.get(cmd_id)
+                    if entry is not None:
+                        entry["result"] = res_obj
+                        entry["event"].set()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(json.dumps({"status": "ok", "id": cmd_id}).encode("utf-8"))
+            except Exception as e:
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(json.dumps({"status": "error", "message": str(e)}).encode("utf-8"))
+        elif self.path.startswith("/trigger_command"):
+            post_data = self._read_body()
+            try:
+                req_obj = json.loads(post_data.strip() or "{}")
+                if not isinstance(req_obj, dict) or not req_obj.get("command"):
+                    raise ValueError("Missing required 'command' field")
+                cmd_name = str(req_obj["command"])
+                payload = req_obj.get("payload") if isinstance(req_obj.get("payload"), dict) else {}
+                timeout_sec = float(req_obj.get("timeout", 15.0))
+                result = _wait_for_in_process_command(cmd_name, payload, timeout=timeout_sec)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(json.dumps(result).encode("utf-8"))
+            except Exception as e:
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": False, "error": str(e)}).encode("utf-8"))
         else:
             self.send_response(404)
             self.end_headers()
@@ -456,11 +622,33 @@ class EasyEDALiveHandler(BaseHTTPRequestHandler):
         pass
 
 
+def _patch_cached_board_design_notes(notes_text: str) -> None:
+    """Updates cached payload and live graph with newly written board design notes."""
+    global _LAST_LIVE_GRAPH, _LAST_LIVE_REPORT
+    cleaned = str(notes_text or "").strip()
+    if _LAST_LIVE_GRAPH is not None:
+        _LAST_LIVE_GRAPH.board_design_notes = cleaned
+    if _CACHE_PAYLOAD_FILE.exists():
+        try:
+            payload = json.loads(_CACHE_PAYLOAD_FILE.read_text(encoding="utf-8"))
+            if isinstance(payload, dict):
+                payload["board_design_notes"] = cleaned
+                _CACHE_PAYLOAD_FILE.write_text(json.dumps(payload), encoding="utf-8")
+        except Exception:
+            pass
+    try:
+        reevaluate_live_report()
+    except Exception:
+        pass
+
+
 def start_live_receiver(port: int = 8765) -> HTTPServer:
-    """Starts the background threaded HTTP receiver for EasyEDA Pro live extensions."""
-    global _ACTIVE_SERVER_PORT, _PULL_REQUESTED
+    """Starts the background threaded HTTP receiver for EasyEDA Pro live extensions (starts idle)."""
+    global _ACTIVE_SERVER_PORT, _ACTIVE_PULL_CMD
     archive_stale_payload()
-    _PULL_REQUESTED = True
+    with _PULL_LOCK:
+        _ACTIVE_PULL_CMD = None
+        _PENDING_COMMANDS.clear()
     server = ThreadingHTTPServer(("127.0.0.1", port), EasyEDALiveHandler)
     _ACTIVE_SERVER_PORT = port
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -563,6 +751,95 @@ def get_datasheet(lcsc_id: str, url: Optional[str] = None) -> Dict[str, Any]:
     return {"status": "not_found", "lcsc_id": clean_id, "message": "Datasheet not cached and no valid download URL supplied"}
 
 
+def get_design_notes() -> Dict[str, Any]:
+    """Returns the current board-level DESIGN NOTES text from the latest live telemetry session."""
+    if _LAST_LIVE_GRAPH is not None:
+        return {
+            "project_name": _LAST_LIVE_GRAPH.project_name or "",
+            "design_notes": _LAST_LIVE_GRAPH.board_design_notes or "",
+        }
+    target = _CACHE_PAYLOAD_FILE if _CACHE_PAYLOAD_FILE.exists() else (
+        _STALE_PAYLOAD_FILE if _STALE_PAYLOAD_FILE.exists() else None
+    )
+    if target is not None:
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {
+                    "project_name": str(data.get("project_name") or ""),
+                    "design_notes": _extract_board_notes_from_dict(data),
+                }
+        except Exception:
+            pass
+    return {"project_name": "", "design_notes": ""}
+
+
+def set_design_notes(
+    notes: str = "",
+    mode: str = "replace",
+    timeout_seconds: float = 15.0,
+    port: int = 8765,
+) -> Dict[str, Any]:
+    """
+    Creates, updates, appends to, or clears the board-level DESIGN NOTES schematic text block
+    in EasyEDA Pro over the unified /poll bridge. Never auto-saves the .epro file.
+    """
+    import socket
+
+    norm_mode = str(mode or "replace").strip().lower()
+    if norm_mode not in ("replace", "append", "clear"):
+        return {
+            "ok": False,
+            "error": f"Invalid mode '{mode}'. Must be one of: 'replace', 'append', 'clear'.",
+        }
+
+    notes_str = str(notes or "").strip()
+    if norm_mode == "append" and not notes_str:
+        return {"ok": False, "error": "Cannot append empty design notes."}
+    if norm_mode == "replace" and not notes_str:
+        norm_mode = "clear"
+
+    target_port = _ACTIVE_SERVER_PORT if _ACTIVE_SERVER_PORT is not None else port
+    if _ACTIVE_SERVER_PORT != target_port:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.2)
+            port_in_use = (s.connect_ex(("127.0.0.1", target_port)) == 0)
+        if not port_in_use:
+            try:
+                start_live_receiver(port=target_port)
+            except Exception:
+                pass
+
+    cmd_payload = {"notes": notes_str, "mode": norm_mode}
+    if _ACTIVE_SERVER_PORT == target_port:
+        result = _wait_for_in_process_command("set_design_notes", cmd_payload, timeout=timeout_seconds)
+    else:
+        ensure_live_receiver_daemon(port=target_port)
+        url = f"http://127.0.0.1:{target_port}/trigger_command"
+        body = json.dumps({
+            "command": "set_design_notes",
+            "payload": cmd_payload,
+            "timeout": timeout_seconds,
+        }).encode("utf-8")
+        result = {"ok": False, "error": "Could not reach local EasyEDA bridge daemon."}
+        try:
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout_seconds + 3.0) as resp:
+                if resp.status == 200:
+                    result = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception as e:
+            result = {"ok": False, "error": f"Bridge communication error: {e}"}
+
+    if isinstance(result, dict) and result.get("ok"):
+        result.setdefault("reminder", "Press Ctrl+S in EasyEDA Pro to save changes to your .epro file.")
+    return result
+
+
 # ==========================================
 # Standard MCP JSON-RPC Stdio Server Loop
 # ==========================================
@@ -638,6 +915,36 @@ TOOLS = [
             "type": "object",
             "properties": {}
         }
+    },
+    {
+        "name": "get_design_notes",
+        "description": "Returns the board-level DESIGN NOTES text captured from the active EasyEDA Pro schematic.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {}
+        }
+    },
+    {
+        "name": "set_design_notes",
+        "description": "Creates, replaces, appends to, or clears the board-level DESIGN NOTES schematic text block in EasyEDA Pro (only call after explicit user confirmation; never auto-saves).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "notes": {
+                    "type": "string",
+                    "description": "Board summary and/or component clarification notes to store in the DESIGN NOTES schematic block."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["replace", "append", "clear"],
+                    "description": "Write mode: 'replace' (default), 'append', or 'clear'."
+                },
+                "timeout_seconds": {
+                    "type": "number",
+                    "description": "Maximum seconds to wait for EasyEDA Pro confirmation (default 15.0)."
+                }
+            }
+        }
     }
 ]
 
@@ -696,6 +1003,16 @@ def run_mcp_server():
                     content = [{"type": "text", "text": json.dumps(out, indent=2)}]
                 elif tool_name == "list_cached_parts":
                     out = list_cached_parts()
+                    content = [{"type": "text", "text": json.dumps(out, indent=2)}]
+                elif tool_name == "get_design_notes":
+                    out = get_design_notes()
+                    content = [{"type": "text", "text": json.dumps(out, indent=2)}]
+                elif tool_name == "set_design_notes":
+                    out = set_design_notes(
+                        args.get("notes", ""),
+                        args.get("mode", "replace"),
+                        float(args.get("timeout_seconds", 15.0)),
+                    )
                     content = [{"type": "text", "text": json.dumps(out, indent=2)}]
                 else:
                     content = [{"type": "text", "text": f"Unknown tool: {tool_name}"}]

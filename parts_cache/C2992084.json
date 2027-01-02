@@ -1,0 +1,21 @@
+{
+  "lcsc_id": "C2992084",
+  "part_number": "S1M",
+  "part_type": "DIODE",
+  "package": "SMB_L4.3-W3.6-LS5.3-RD",
+  "pin_map": {
+    "1": "K",
+    "2": "A"
+  },
+  "power_pins": [],
+  "ground_pins": [],
+  "voltage_limits": {
+    "vrrm_max": 1000.0,
+    "vf_max": 1.1,
+    "if_max": 1.0
+  },
+  "notes": [
+    "1A 1000V standard silicon rectifier diode. Pin 1 = Cathode (K, band), Pin 2 = Anode (A).",
+    "Low reverse leakage (~1-5 uA max at 25C) compared to Schottky diodes, but higher forward voltage drop (~0.75-0.85 V at 80 mA, 1.1 V max at 1 A)."
+  ]
+}

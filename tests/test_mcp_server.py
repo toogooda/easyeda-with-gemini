@@ -39,13 +39,14 @@ def test_audit_schematic_fixture():
     assert "🟡" not in report
     assert "🟢" not in report
 
-    # Check factual section headers in order
-    sec0_pos = report.index("## 0. Active Component Profile Inventory")
+    # Check factual section headers in order (Board Design Notes MUST precede Profile Inventory)
+    sec0_notes_pos = report.index("## 0. Board Design Notes (From EasyEDA Pro Schematic)")
+    sec0_pos = report.index("## 0.5 Active Component Profile Inventory")
     sec1_pos = report.index("## 1. Diodes, LEDs & Protection Devices (Pin & Net Telemetry)")
     sec2_pos = report.index("## 2. Transistors & Switching FETs (Pin & Net Telemetry)")
     sec3_pos = report.index("## 3. Integrated Circuits, Regulators & Peripherals")
     sec4_pos = report.index("## 4. Microcontrollers & Clock Sources")
-    assert sec0_pos < sec1_pos < sec2_pos < sec3_pos < sec4_pos
+    assert sec0_notes_pos < sec0_pos < sec1_pos < sec2_pos < sec3_pos < sec4_pos
 
     # Check key components & nets are exposed factually
     assert "D2" in report
@@ -67,7 +68,9 @@ def test_audit_schematic_real_project():
     assert "**Source:**" in report
     assert "**BOM:**" in report
     assert "## Summary of Issues" not in report
-    assert "## 0. Active Component Profile Inventory" in report
+    assert "## 0. Board Design Notes (From EasyEDA Pro Schematic)" in report
+    assert "## 0.5 Active Component Profile Inventory" in report
+    assert report.index("## 0. Board Design Notes") < report.index("## 0.5 Active Component Profile Inventory")
     assert "## 1. Diodes, LEDs & Protection Devices (Pin & Net Telemetry)" in report
     assert "## 2. Transistors & Switching FETs (Pin & Net Telemetry)" in report
     assert "## 3. Integrated Circuits, Regulators & Peripherals" in report
@@ -451,4 +454,173 @@ def test_pcb_not_open_warning():
     report = generate_schematic_report(graph, PartsManager())
     assert "**PCB Geometry Captured:** `No`" in report
     assert "PCB layout geometry not present in payload" in report
+
+
+def test_board_design_notes_read_first_and_merge_preservation():
+    from src.easyeda.server import _build_graph_from_payload, _merge_with_previous_payload
+    from src.easyeda.reporter import generate_schematic_report
+    from src.easyeda.parts_manager import PartsManager
+
+    sch_payload = {
+        "project_name": "Outdoor_Sensor_Node",
+        "sch_open": True,
+        "pcb_open": False,
+        "board_design_notes": "DESIGN NOTES:\nOutdoor enclosure; 5V USB powered.\nU1: Alternate SKU populated on same footprint.",
+        "components": [
+            {
+                "ref_des": "U1",
+                "value": "TEST_IC",
+                "lcsc_id": "C12345",
+                "pins": [{"number": "1", "name": "VDD", "net": "3V3"}]
+            }
+        ],
+    }
+    graph = _build_graph_from_payload(json.dumps(sch_payload))
+    assert "Outdoor enclosure; 5V USB powered." in graph.board_design_notes
+
+    report = generate_schematic_report(graph, PartsManager())
+    notes_pos = report.index("## 0. Board Design Notes (From EasyEDA Pro Schematic)")
+    inv_pos = report.index("## 0.5 Active Component Profile Inventory")
+    assert notes_pos < inv_pos
+    assert "Outdoor enclosure; 5V USB powered." in report
+    assert "U1: Alternate SKU populated on same footprint." in report
+
+    # Verify a subsequent PCB-only payload preserves previously captured board_design_notes
+    _CACHE_PAYLOAD_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _CACHE_PAYLOAD_FILE.write_text(json.dumps(sch_payload), encoding="utf-8")
+    try:
+        pcb_only = {
+            "project_name": "Outdoor_Sensor_Node",
+            "sch_open": False,
+            "pcb_open": True,
+            "pcb_components": [{"ref_des": "U1", "x": 10, "y": 10, "layer": 1, "pads": []}],
+            "components": [],
+        }
+        merged = json.loads(_merge_with_previous_payload(json.dumps(pcb_only)))
+        assert "Outdoor enclosure; 5V USB powered." in merged.get("board_design_notes", "")
+
+        # Verify a fresh schematic pull with empty notes clears them (respects user deleting notes)
+        cleared_sch = {
+            "project_name": "Outdoor_Sensor_Node",
+            "sch_open": True,
+            "pcb_open": True,
+            "board_design_notes": "",
+            "components": [],
+        }
+        merged_cleared = json.loads(_merge_with_previous_payload(json.dumps(cleared_sch)))
+        assert merged_cleared.get("board_design_notes", "") == ""
+    finally:
+        if _CACHE_PAYLOAD_FILE.exists():
+            _CACHE_PAYLOAD_FILE.unlink()
+
+
+def test_poll_starts_idle_and_clears_unconditionally_on_timeout():
+    from src.easyeda.server import request_live_pull
+
+    server = start_live_receiver(port=8770)
+    try:
+        # 1. Server must start strictly idle (never auto-triggering phantom pulls)
+        with urllib.request.urlopen("http://127.0.0.1:8770/poll?client=localhost", timeout=2) as r:
+            assert json.loads(r.read().decode("utf-8")) == {"command": "idle"}
+
+        # 2. A timed-out pull must unconditionally reset /poll back to idle
+        res = request_live_pull(timeout=0.25, port=8770)
+        assert res is None
+
+        with urllib.request.urlopen("http://127.0.0.1:8770/poll?client=localhost", timeout=2) as r:
+            assert json.loads(r.read().decode("utf-8")) == {"command": "idle"}
+    finally:
+        server.shutdown()
+
+
+def test_set_and_get_design_notes_roundtrip_and_validation():
+    import threading
+    import time
+    from src.easyeda.server import get_design_notes, set_design_notes
+
+    # Input validation tests (no server needed)
+    bad_mode = set_design_notes("Some note", mode="invalid_mode")
+    assert bad_mode["ok"] is False
+    assert "Invalid mode" in bad_mode["error"]
+
+    empty_append = set_design_notes("   ", mode="append")
+    assert empty_append["ok"] is False
+
+    # End-to-end /poll -> set_design_notes -> /command_result round-trip
+    server = start_live_receiver(port=8771)
+    stop_client = threading.Event()
+    received_commands = []
+
+    def simulated_extension():
+        while not stop_client.is_set():
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:8771/poll?client=localhost", timeout=2) as r:
+                    data = json.loads(r.read().decode("utf-8"))
+                    if data.get("command") == "set_design_notes":
+                        received_commands.append(data)
+                        ack = json.dumps({
+                            "id": data["id"],
+                            "ok": True,
+                            "mode": data.get("mode", "replace"),
+                            "sheet": "Sheet1",
+                            "created": True,
+                            "design_notes": "DESIGN NOTES:\n" + data.get("notes", ""),
+                        }).encode("utf-8")
+                        req = urllib.request.Request(
+                            "http://127.0.0.1:8771/command_result?client=localhost",
+                            data=ack,
+                            headers={"Content-Type": "application/json"},
+                        )
+                        urllib.request.urlopen(req, timeout=2).read()
+            except Exception:
+                pass
+            time.sleep(0.05)
+
+    t = threading.Thread(target=simulated_extension, daemon=True)
+    t.start()
+    try:
+        # Seed a cached payload so _patch_cached_board_design_notes can patch it
+        _CACHE_PAYLOAD_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _CACHE_PAYLOAD_FILE.write_text(json.dumps({"project_name": "Notes_Board", "components": []}), encoding="utf-8")
+
+        result = set_design_notes("Outdoor weatherproof sensor board; 5V regulated.", mode="replace", timeout_seconds=3.0, port=8771)
+        assert result["ok"] is True
+        assert result["created"] is True
+        assert "Ctrl+S" in result["reminder"]
+        assert len(received_commands) == 1
+        assert received_commands[0]["id"].startswith("cmd_")
+
+        # After ACK, /poll must immediately be back to idle
+        with urllib.request.urlopen("http://127.0.0.1:8771/poll?client=localhost", timeout=2) as r:
+            assert json.loads(r.read().decode("utf-8")) == {"command": "idle"}
+
+        # get_design_notes() must immediately return the newly patched notes
+        stored = get_design_notes()
+        assert "Outdoor weatherproof sensor board; 5V regulated." in stored["design_notes"]
+
+        # Verify single-dispatch lease: if two pollers query /poll before ACK, only the first receives the write command
+        second_poll_responses = []
+
+        def enqueue_and_check():
+            set_design_notes("Single dispatch check", mode="replace", timeout_seconds=1.5, port=8771)
+
+        stop_client.set()
+        t.join(timeout=1.0)
+        writer_thread = threading.Thread(target=enqueue_and_check, daemon=True)
+        writer_thread.start()
+        time.sleep(0.15)
+        with urllib.request.urlopen("http://127.0.0.1:8771/poll?client=localhost", timeout=2) as r1:
+            first_resp = json.loads(r1.read().decode("utf-8"))
+        with urllib.request.urlopen("http://127.0.0.1:8771/poll?client=localhost", timeout=2) as r2:
+            second_resp = json.loads(r2.read().decode("utf-8"))
+        second_poll_responses.extend([first_resp, second_resp])
+        assert first_resp["command"] == "set_design_notes"
+        assert second_resp == {"command": "idle"}
+        writer_thread.join(timeout=2.5)
+    finally:
+        stop_client.set()
+        server.shutdown()
+        for f in (_CACHE_PAYLOAD_FILE, _CACHE_REPORT_FILE, _STALE_PAYLOAD_FILE):
+            if f.exists():
+                f.unlink()
 
